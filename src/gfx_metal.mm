@@ -583,7 +583,7 @@ struct MetalGfx : Gfx {
     uint32_t stencil_ref = 0, cull = 0, fill = 0, bias[2] = {};
     MTLViewport vp{}; MTLScissorRect sc{};
     HVU vu; HFU fu;
-    uint64_t vu_gen = 0, fu_gen = 0, rs_gen = 0; bool vu_xform = false, rs_xform = false; uint8_t fu_has_mask = 0;
+    uint64_t vu_gen = 0, fu_gen = 0, rs_gen = 0, pso_fu_gen = 0, pso_rs_gen = 0, smp_ss_gen = 0; bool vu_xform = false, rs_xform = false; uint8_t fu_has_mask = 0, pso_has_mask = 0;
     id<MTLBuffer> vbuf = nil;
     id<MTLTexture> tex[4] = {nil, nil, nil, nil};
     id<MTLSamplerState> smp[4] = {nil, nil, nil, nil}; uint32_t smp_key[4] = {};
@@ -649,6 +649,8 @@ struct MetalGfx : Gfx {
   }
 
   // GetFrontBufferData / GetRenderTargetData into a CPU-side offscreen surface (photo mode / D3DXLoadSurfaceFromSurface): stall, copy, nearest-scale into guest memory.
+  id<MTLBuffer> readback_buf = nil;
+  size_t readback_cap = 0;
   void readback(Runtime& rt, uint32_t dst, uint32_t src, const int32_t* sr, id<MTLTexture> override_tex = nil, const int32_t* dr = nullptr) {
     D3DObj& d = d3d_obj(dst);
     if (d.kind != D3DObj::Surface || fmt_bytes(d.format) != 4) return;
@@ -664,14 +666,6 @@ struct MetalGfx : Gfx {
       if (!st) { Tgt* sT = ensure_tgt(tgt_key(src)); st = sT->color; }
       if (!st) return;
       uint32_t sw = uint32_t(st.width), sh = uint32_t(st.height);
-      id<MTLBuffer> buf = [dev newBufferWithLength:size_t(sw) * sh * 4 options:MTLResourceStorageModeShared];
-      ensure_cb();
-      id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-      [b copyFromTexture:st sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(sw, sh, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:sw * 4 destinationBytesPerImage:size_t(sw) * sh * 4];
-      [b endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
-      cb = nil;
       uint32_t x0 = sr ? uint32_t(std::max(sr[0], 0)) : 0, y0 = sr ? uint32_t(std::max(sr[1], 0)) : 0;
       uint32_t x1 = sr ? std::min<uint32_t>(sr[2], sw) : sw, y1 = sr ? std::min<uint32_t>(sr[3], sh) : sh;
       if (x1 <= x0 || y1 <= y0) return;
@@ -679,15 +673,32 @@ struct MetalGfx : Gfx {
       uint32_t dx0 = dr ? uint32_t(std::max(dr[0], 0)) : 0, dy0 = dr ? uint32_t(std::max(dr[1], 0)) : 0;
       uint32_t dx1 = dr ? std::min<uint32_t>(dr[2], tw) : tw, dy1 = dr ? std::min<uint32_t>(dr[3], th) : th;
       if (dx1 <= dx0 || dy1 <= dy0) return;
-      uint32_t dw = dx1 - dx0, dh = dy1 - dy0;
+      uint32_t rw = x1 - x0, rh = y1 - y0, dw = dx1 - dx0, dh = dy1 - dy0;
+      size_t row_bytes = size_t(rw) * 4, need = row_bytes * rh;
+      if (!readback_buf || readback_cap < need) {
+        readback_cap = std::max(need, size_t(1024 * 1024));
+        readback_buf = [dev newBufferWithLength:readback_cap options:MTLResourceStorageModeShared];
+      }
+      ensure_cb();
+      id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+      [b copyFromTexture:st sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x0, y0, 0) sourceSize:MTLSizeMake(rw, rh, 1) toBuffer:readback_buf destinationOffset:0 destinationBytesPerRow:row_bytes destinationBytesPerImage:need];
+      [b endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      cb = nil;
       bool keep_alpha = (d.format == F_A8R8G8B8 || d.format == F_A8B8G8R8);
       uint32_t a_mask = keep_alpha ? 0u : 0xff000000u;
-      const uint8_t* p = (const uint8_t*)buf.contents;
+      const uint8_t* p = (const uint8_t*)readback_buf.contents;
       uint8_t* out = (uint8_t*)rt.g.ptr(l.data);
-      for (uint32_t y = 0; y < dh; y++) {
-        const uint32_t* row = (const uint32_t*)(p + size_t(y0 + uint64_t(y) * (y1 - y0) / dh) * sw * 4);
-        uint32_t* o = (uint32_t*)(out + size_t(dy0 + y) * l.pitch) + dx0;
-        for (uint32_t x = 0; x < dw; x++) o[x] = row[x0 + uint64_t(x) * (x1 - x0) / dw] | a_mask;
+      if (rw == dw && rh == dh && !a_mask) {
+        for (uint32_t y = 0; y < dh; y++)
+          memcpy(out + size_t(dy0 + y) * l.pitch + size_t(dx0) * 4, p + size_t(y) * row_bytes, row_bytes);
+      } else {
+        for (uint32_t y = 0; y < dh; y++) {
+          const uint32_t* row = (const uint32_t*)(p + size_t(uint64_t(y) * rh / dh) * row_bytes);
+          uint32_t* o = (uint32_t*)(out + size_t(dy0 + y) * l.pitch) + dx0;
+          for (uint32_t x = 0; x < dw; x++) o[x] = row[uint64_t(x) * rw / dw] | a_mask;
+        }
       }
       owner->version++; owner->dirty = true;
       d.version++; d.dirty = true;
@@ -1717,15 +1728,24 @@ struct MetalGfx : Gfx {
       bool has[4] = {tex[0] != nil, tex[1] != nil, tex[2] != nil, tex[3] != nil};
       uint8_t has_mask = uint8_t((has[0] ? 1 : 0) | (has[1] ? 2 : 0) | (has[2] ? 4 : 0) | (has[3] ? 8 : 0));
       id<MTLRenderCommandEncoder> e = pass();
-      id<MTLRenderPipelineState> want_pso = nil; uint64_t pkey = fixed_function_psokey(st, has);
       EncCache& C = ec;
       apply_state(e, st, l.transformed);
-      if (st.ps) { SProg* pp = get_prog(st.ps); if (!pp) { skipped_shader++; return; } pkey = spso_key(st, 0, st.ps, 0, nullptr); want_pso = get_spso(st, pkey, nullptr, pp, nullptr, nullptr); pkey |= 1ull << 63; }
-      else {
-        g_ffs_cnt[(pkey >> 59) & 7]++;
+      if (st.ps) {
+        SProg* pp = get_prog(st.ps); if (!pp) { skipped_shader++; return; }
+        uint64_t pkey = spso_key(st, 0, st.ps, 0, nullptr);
+        id<MTLRenderPipelineState> want_pso = get_spso(st, pkey, nullptr, pp, nullptr, nullptr);
+        pkey |= 1ull << 63;
+        if (pkey != C.pso_key || !C.pso) { C.pso = want_pso; C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
+        C.pso_fu_gen = 0;
+      } else {
+        if (!C.pso || C.pso_fu_gen != st.fu_gen || C.pso_rs_gen != st.rs_gen || C.pso_has_mask != has_mask || (C.pso_key >> 63)) {
+          uint64_t pkey = fixed_function_psokey(st, has);
+          C.pso_fu_gen = st.fu_gen; C.pso_rs_gen = st.rs_gen; C.pso_has_mask = has_mask;
+          if (pkey != C.pso_key || !C.pso) { C.pso = get_pso(st, has); C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
+        }
+        g_ffs_cnt[(C.pso_key >> 59) & 7]++;
         if (st.rs[27]) g_blend_cnt++;
       }
-      if (pkey != C.pso_key || !C.pso) { C.pso = want_pso ? want_pso : get_pso(st, has); C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
       if (!C.have_vu || C.vu_gen != st.vu_gen || C.vu_xform != l.transformed) {
         HVU vu; fill_vu(st, l, vu);
         C.vu_gen = st.vu_gen; C.vu_xform = l.transformed;
@@ -1740,12 +1760,16 @@ struct MetalGfx : Gfx {
           C.fu_gen = st.fu_gen; C.fu_has_mask = has_mask;
           if (!C.have_fu || memcmp(&fu, &C.fu, sizeof fu)) { C.fu = fu; C.have_fu = true; [e setFragmentBytes:&fu length:sizeof fu atIndex:1]; }
         }
+        bool check_smp = (C.smp_ss_gen != st.ss_gen) || !C.smp[0];
         for (int s = 0; s < 4; s++) {
           __unsafe_unretained id<MTLTexture> t = tex[s] ? tex[s] : white;
           if (t != C.tex[s]) { C.tex[s] = t; [e setFragmentTexture:t atIndex:s]; }
-          uint32_t skey = samplerkey(st, s);
-          if (skey != C.smp_key[s] || !C.smp[s]) { C.smp[s] = get_sampler(st, s); C.smp_key[s] = skey; [e setFragmentSamplerState:C.smp[s] atIndex:s]; }
+          if (check_smp) {
+            uint32_t skey = samplerkey(st, s);
+            if (skey != C.smp_key[s] || !C.smp[s]) { C.smp[s] = get_sampler(st, s); C.smp_key[s] = skey; [e setFragmentSamplerState:C.smp[s] atIndex:s]; }
+          }
         }
+        if (check_smp) C.smp_ss_gen = st.ss_gen;
       }
       if (indexed_draw) [e drawIndexedPrimitives:mp indexCount:draw_count indexType:idx32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16 indexBuffer:ibuf indexBufferOffset:ioff instanceCount:1 baseVertex:base_vtx baseInstance:0];
       else [e drawPrimitives:mp vertexStart:dc.indexed ? 0 : (stat ? dc.base_vertex : 0) vertexCount:draw_count];

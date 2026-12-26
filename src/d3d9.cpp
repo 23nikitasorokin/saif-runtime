@@ -781,7 +781,7 @@ DEV(SetTextureStageState, 3) {
   return 0;
 });
 DEV(GetTextureStageState, 3) { rt.g.at<uint32_t>(rt.arg(3)) = (rt.arg(1) < 8 && rt.arg(2) < 33) ? d3d_state().tss[rt.arg(1)][rt.arg(2)] : 0; return 0; });
-DEV(SetSamplerState, 3) { uint32_t s = rt.arg(1); if (s < 16 && rt.arg(2) < 14) d3d_state().ss[s][rt.arg(2)] = rt.arg(3); return 0; });
+DEV(SetSamplerState, 3) { uint32_t s = rt.arg(1), k = rt.arg(2), v = rt.arg(3); if (s < 16 && k < 14) { D3DState& st = d3d_state(); if (st.ss[s][k] != v) { st.ss[s][k] = v; st.ss_gen++; } } return 0; });
 DEV(GetSamplerState, 3) { uint32_t s = rt.arg(1); rt.g.at<uint32_t>(rt.arg(3)) = (s < 16 && rt.arg(2) < 14) ? d3d_state().ss[s][rt.arg(2)] : 0; return 0; });
 DEV(ValidateDevice, 1) { rt.g.at<uint32_t>(rt.arg(1)) = 1; return 0; });
 DEV(SetScissorRect, 1) { D3DState& s = d3d_state(); memcpy(s.scissor, rt.g.ptr(rt.arg(1)), 16); s.rs_gen++; return 0; });
@@ -956,7 +956,7 @@ static void sb_copy(D3DState& dst, const D3DState& src, uint32_t type) {
     memcpy(dst.streams, src.streams, sizeof dst.streams); dst.index_buffer = src.index_buffer;
     memcpy(dst.viewport, src.viewport, sizeof dst.viewport); memcpy(dst.scissor, src.scissor, sizeof dst.scissor);
   }
-  dst.vu_gen++; dst.fu_gen++; dst.rs_gen++;
+  dst.vu_gen++; dst.fu_gen++; dst.rs_gen++; dst.ss_gen++;
 }
 #define DIFF_COPY(field) if (memcmp(&a.field, &b.field, sizeof a.field)) memcpy(&dst.field, &b.field, sizeof dst.field);
 static void sb_apply_diff(D3DState& dst, const D3DState& a, const D3DState& b) {   // a = before, b = after recording
@@ -966,7 +966,7 @@ static void sb_apply_diff(D3DState& dst, const D3DState& a, const D3DState& b) {
   for (int i = 0; i < 16; i++) if (a.textures[i] != b.textures[i]) dst.textures[i] = b.textures[i];
   DIFF_COPY(vs) DIFF_COPY(ps) DIFF_COPY(vdecl) DIFF_COPY(fvf) DIFF_COPY(index_buffer) DIFF_COPY(viewport) DIFF_COPY(scissor) DIFF_COPY(material)
   DIFF_COPY(world) DIFF_COPY(view) DIFF_COPY(proj) DIFF_COPY(tex) DIFF_COPY(streams) DIFF_COPY(lights) DIFF_COPY(vs_const) DIFF_COPY(ps_const)
-  dst.vu_gen++; dst.fu_gen++; dst.rs_gen++;
+  dst.vu_gen++; dst.fu_gen++; dst.rs_gen++; dst.ss_gen++;
 }
 DEV(CreateStateBlock, 2) {
   uint32_t id = new_obj(rt, D3DObj::StateBlock);

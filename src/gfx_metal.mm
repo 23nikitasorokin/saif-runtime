@@ -1637,19 +1637,15 @@ struct MetalGfx : Gfx {
             [e setFragmentTexture:splash_cover_tex atIndex:0];
             [e setFragmentSamplerState:blit_smp atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            // Smooth animated loading bar at the bottom while waiting for SA-MP to finish connecting.
-            double secs = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            float phase = float(fmod(secs * 0.55, 1.0));
-            float bw = 0.28f;
-            float bx = -bw + phase * (1.0f + 2.0f * bw);
-            float bx0 = std::max(0.0f, bx), bx1 = std::min(1.0f, bx + bw);
-            if (bx1 > bx0) {
-              float bh = std::max(4.0f, float(dh) / 180.0f) / float(dh);
-              float bar_rect[4] = {bx0, 1.0f - bh, bx1 - bx0, bh};
-              [e setVertexBytes:bar_rect length:sizeof bar_rect atIndex:0];
-              [e setFragmentTexture:white atIndex:0];
-              [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            }
+            // Smooth left-to-right filling progress bar while waiting for SA-MP to finish connecting.
+            static auto bar_t0 = std::chrono::steady_clock::now();
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - bar_t0).count();
+            float fill = float(0.95 * (1.0 - std::exp(-elapsed / 1.8)));
+            float bh = std::max(5.0f, float(dh) / 160.0f) / float(dh);
+            float bar_rect[4] = {0.0f, 1.0f - bh, std::max(0.02f, fill), bh};
+            [e setVertexBytes:bar_rect length:sizeof bar_rect atIndex:0];
+            [e setFragmentTexture:white atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [e endEncoding];
             [cb presentDrawable:dr];
           }

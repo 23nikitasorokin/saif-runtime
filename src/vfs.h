@@ -25,13 +25,14 @@ class Vfs {
   // Case-insensitive lookup of `norm` under `root`; "" if missing.
   std::string find_ci(const std::string& root, const std::string& rel);
   // Replace what a guest path reads as: `norm_lower` is the normalized path in lower case (e.g. "/gta/data/gta.dat"), `host_file` the content to serve.
-  void add_override(const std::string& norm_lower, const std::string& host_file) { overrides_[norm_lower] = host_file; }
+  void add_override(const std::string& norm_lower, const std::string& host_file) { overrides_[norm_lower] = host_file; read_cache_.clear(); }
   std::string game_dir_;
   std::vector<std::string> extra_roots_;   // optional read-only dirs that also appear under C:\GTA, searched in order (the SA-MP client's data files)
 
  private:
   std::string overlay_;
   std::unordered_map<std::string, std::string> overrides_;
+  std::unordered_map<std::string, std::string> read_cache_;
   std::unordered_map<std::string, std::unordered_map<std::string, std::string>> dircache_;
 };
 

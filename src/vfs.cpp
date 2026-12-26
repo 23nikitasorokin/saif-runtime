@@ -87,16 +87,22 @@ static bool under_root(const std::string& n, std::string& rel) {
 }
 
 std::string Vfs::resolve_read(const std::string& gp) {
+  auto ci = read_cache_.find(gp);
+  if (ci != read_cache_.end()) return ci->second;
   std::string n = normalize(gp), rel;
-  if (!overrides_.empty()) { auto o = overrides_.find(lower(n)); if (o != overrides_.end()) return o->second; }
-  std::string ov = find_ci(overlay_, n);
-  if (!ov.empty() && exists(ov)) return ov;
-  if (under_root(n, rel)) {
-    std::string g = find_ci(game_dir_, rel);
-    if (!g.empty() && exists(g)) return g;
-    for (auto& xr : extra_roots_) { g = find_ci(xr, rel); if (!g.empty() && exists(g)) return g; }
+  std::string res;
+  if (!overrides_.empty()) { auto o = overrides_.find(lower(n)); if (o != overrides_.end()) res = o->second; }
+  if (res.empty()) {
+    std::string ov = find_ci(overlay_, n);
+    if (!ov.empty() && exists(ov)) res = ov;
   }
-  return "";
+  if (res.empty() && under_root(n, rel)) {
+    std::string g = find_ci(game_dir_, rel);
+    if (!g.empty() && exists(g)) res = g;
+    else for (auto& xr : extra_roots_) { g = find_ci(xr, rel); if (!g.empty() && exists(g)) { res = g; break; } }
+  }
+  if (!res.empty() && read_cache_.size() < 4096) read_cache_[gp] = res;
+  return res;
 }
 
 std::string Vfs::resolve_write(const std::string& gp, bool keep_existing) {
@@ -105,6 +111,8 @@ std::string Vfs::resolve_write(const std::string& gp, bool keep_existing) {
   std::string target = (!existing.empty() && exists(existing)) ? existing : overlay_ + n;
   if (!exists(target)) {
     mkdirs(target);
+    read_cache_.clear();
+    dircache_.clear();
     if (keep_existing && under_root(n, rel)) {
       std::string g = find_ci(game_dir_, rel);
       if (!g.empty() && exists(g)) {  // copy-on-write

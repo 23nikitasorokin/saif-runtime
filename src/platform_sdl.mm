@@ -177,7 +177,7 @@ static void fps_ui_create() {
   NSWindow* w = (NSWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
   if (!w) return;
   NSView* cv = w.contentView;
-  CGFloat W = 312, H = 24;
+  CGFloat W = 468, H = 24;
   // Bottom-right corner of the game window.
   g_fps_label = [[NSTextField alloc] initWithFrame:NSMakeRect(cv.bounds.size.width - W - 12, 12, W, H)];
   g_fps_label.editable = NO; g_fps_label.bordered = NO; g_fps_label.selectable = NO;
@@ -199,9 +199,18 @@ static void fps_ui_toggle() {
 void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms) {
   if (!g_fps_label || !g_fps_visible) return;
   NSString* layout = current_input_layout_short();
-  NSString* txt = gpu_ms > 0.0f
-    ? [NSString stringWithFormat:@"%.0f FPS  %.1fms  GPU %.1fms  [%@]", fps, frame_ms, gpu_ms, layout]
-    : [NSString stringWithFormat:@"%.0f FPS  %.1fms  [%@]", fps, frame_ms, layout];
+  float px = 0.f, py = 0.f, pz = 0.f;
+  extern bool samp_player_pos(float& x, float& y, float& z);
+  bool has_pos = samp_player_pos(px, py, pz);
+  NSString* txt;
+  if (has_pos && gpu_ms > 0.0f)
+    txt = [NSString stringWithFormat:@"%.0f FPS  %.1fms  GPU %.1fms  [%@]  (%.0f, %.0f, %.0f)", fps, frame_ms, gpu_ms, layout, px, py, pz];
+  else if (has_pos)
+    txt = [NSString stringWithFormat:@"%.0f FPS  %.1fms  [%@]  (%.0f, %.0f, %.0f)", fps, frame_ms, layout, px, py, pz];
+  else if (gpu_ms > 0.0f)
+    txt = [NSString stringWithFormat:@"%.0f FPS  %.1fms  GPU %.1fms  [%@]", fps, frame_ms, gpu_ms, layout];
+  else
+    txt = [NSString stringWithFormat:@"%.0f FPS  %.1fms  [%@]", fps, frame_ms, layout];
   dispatch_async(dispatch_get_main_queue(), ^{
     if (g_fps_label) g_fps_label.stringValue = txt;
   });

@@ -44,8 +44,17 @@ std::string& guest_cmdline() { static std::string s = "\"C:\\GTA\\gta_sa.exe\"";
 bool samp_enabled() { return getenv("GTA_SAMP") != nullptr; }
 static std::atomic<bool> g_samp_can_open_chat{false};
 static std::atomic<bool> g_samp_world_ready{false};
+static std::atomic<bool> g_samp_has_pos{false};
+static std::atomic<float> g_samp_px{0.f}, g_samp_py{0.f}, g_samp_pz{0.f};
 bool samp_can_open_chat() { return g_samp_can_open_chat.load(std::memory_order_relaxed); }
 bool samp_world_ready() { return g_samp_world_ready.load(std::memory_order_relaxed); }
+bool samp_player_pos(float& x, float& y, float& z) {
+  if (!g_samp_has_pos.load(std::memory_order_relaxed)) return false;
+  x = g_samp_px.load(std::memory_order_relaxed);
+  y = g_samp_py.load(std::memory_order_relaxed);
+  z = g_samp_pz.load(std::memory_order_relaxed);
+  return true;
+}
 
 static bool dir_has_client(const std::string& d) { struct stat st; return stat((d + "/samp.dll").c_str(), &st) == 0; }
 
@@ -516,6 +525,25 @@ void samp_tick(Runtime& rt) {
     bool score_open = scr && safe_u32(scr) != 0;
     bool playing = ng && !menu_open && !chat_open && !dialog_open && !score_open && rt.g.at<uint32_t>(kGameState) == 9;
     g_samp_can_open_chat.store(playing, std::memory_order_relaxed);
+    // Cache live player coordinates for the FPS HUD badge.
+    {
+      uint32_t ped = safe_u32(0xb7cd98);
+      if (ped > 0x400000 && ped < 0x70000000) {
+        uint32_t pm = safe_u32(ped + 0x14);
+        float px, py, pz;
+        if (pm > 0x400000 && pm < 0x70000000) {
+          px = rt.g.at<float>(pm + 0x30); py = rt.g.at<float>(pm + 0x34); pz = rt.g.at<float>(pm + 0x38);
+        } else {
+          px = rt.g.at<float>(ped + 4); py = rt.g.at<float>(ped + 8); pz = rt.g.at<float>(ped + 12);
+        }
+        g_samp_px.store(px, std::memory_order_relaxed);
+        g_samp_py.store(py, std::memory_order_relaxed);
+        g_samp_pz.store(pz, std::memory_order_relaxed);
+        g_samp_has_pos.store(true, std::memory_order_relaxed);
+      } else {
+        g_samp_has_pos.store(false, std::memory_order_relaxed);
+      }
+    }
     // Once SA-MP reaches game state 9 and the world fade has been cleared or the join dialog/netgame is active, stop holding the splash cover.
     if (!g_samp_world_ready.load(std::memory_order_relaxed) &&
         rt.g.at<uint32_t>(kGameState) == 9 && (connected_at != 0 || dialog_open)) {

@@ -875,7 +875,10 @@ struct MetalGfx : Gfx {
     return (uint8_t*)nb.contents;
   }
 
-  __unsafe_unretained id<MTLRenderCommandEncoder> pass() {
+  void* pass_raw() {
+    return (__bridge void*)pass();
+  }
+  id<MTLRenderCommandEncoder> pass() {
     if (enc) return enc;
     ensure_cb();
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -904,7 +907,10 @@ struct MetalGfx : Gfx {
     }
   }
 
-  __unsafe_unretained id<MTLTexture> get_texture(Runtime& rt, uint32_t id) {
+  void* get_texture_raw(Runtime& rt, uint32_t id) {
+    return (__bridge void*)get_texture(rt, id);
+  }
+  id<MTLTexture> get_texture(Runtime& rt, uint32_t id) {
     D3DObj& o = d3d_obj(id);
     if (o.kind != D3DObj::Texture) return nil;
     if (o.is_rt) return ensure_tgt(id)->color;
@@ -1094,20 +1100,25 @@ struct MetalGfx : Gfx {
   }
 
   void fill_vu(const D3DState& st, const Layout& l, HVU& u) {
-    memset(&u, 0, sizeof u);
+    if (l.transformed) {
+      u.vp[0] = w; u.vp[1] = h; u.vp[2] = 0; u.vp[3] = 0;
+      u.flags[0] = 1;
+      return;
+    }
     memcpy(u.world, st.world[0], 64); memcpy(u.view, st.view, 64); memcpy(u.proj, st.proj, 64);
     for (int i = 0; i < 4; i++) memcpy(u.tex[i], st.tex[i], 64);
-    u.vp[0] = w; u.vp[1] = h;
+    u.vp[0] = w; u.vp[1] = h; u.vp[2] = 0; u.vp[3] = 0;
     memcpy(u.mat_diff, st.material.diffuse, 16); memcpy(u.mat_amb, st.material.ambient, 16);
     memcpy(u.mat_spec, st.material.specular, 16); memcpy(u.mat_emis, st.material.emissive, 16);
-    u.mat_misc[0] = st.material.power;
+    u.mat_misc[0] = st.material.power; u.mat_misc[1] = u.mat_misc[2] = u.mat_misc[3] = 0;
     uint32_t amb = st.rs[139];
     u.amb[0] = ((amb >> 16) & 255) / 255.f; u.amb[1] = ((amb >> 8) & 255) / 255.f; u.amb[2] = (amb & 255) / 255.f; u.amb[3] = (amb >> 24) / 255.f;
     // fog: table mode wins over vertex mode
     uint32_t fm = st.rs[28] ? (st.rs[35] ? st.rs[35] : st.rs[140]) : 0;
     u.fog[0] = bits_f(st.rs[36]); u.fog[1] = bits_f(st.rs[37]); u.fog[2] = bits_f(st.rs[38]); u.fog[3] = float(fm);
-    u.flags[0] = (l.transformed ? 1 : 0) | (st.rs[137] ? 2 : 0) | (st.rs[141] ? 4 : 0) | (st.rs[29] ? 8 : 0) | (st.rs[142] ? 32 : 0) |
+    u.flags[0] = (st.rs[137] ? 2 : 0) | (st.rs[141] ? 4 : 0) | (st.rs[29] ? 8 : 0) | (st.rs[142] ? 32 : 0) |
                  (st.rs[145] & 3) << 8 | (st.rs[146] & 3) << 10 | (st.rs[147] & 3) << 12 | (st.rs[148] & 3) << 14;
+    u.flags[1] = u.flags[2] = u.flags[3] = 0;
     for (int s = 0; s < 4; s++) {
       uint32_t idx = st.tss[s][11], flags = st.tss[s][24];
       u.tc[s][0] = idx & 0xffff;
@@ -1115,18 +1126,19 @@ struct MetalGfx : Gfx {
       u.tc[s][2] = flags & 7;
       u.tc[s][3] = (flags & 256) ? 1 : 0;
     }
+    if (!st.rs[137]) return;   // lighting disabled: skip transforming all 8 lights + cosf()
     auto xform = [&](const float* p, float* o, float wv) {
       for (int j = 0; j < 3; j++) o[j] = p[0] * st.view[j] + p[1] * st.view[4 + j] + p[2] * st.view[8 + j] + wv * st.view[12 + j];
     };
     for (int i = 0; i < 8; i++) {
       const auto& L = st.lights[i];
       HLight& o = u.lights[i];
-      if (!L.valid || !L.enabled || L.type < 1 || L.type > 3) continue;
+      if (!L.valid || !L.enabled || L.type < 1 || L.type > 3) { o.pos[3] = 0.f; continue; }
       memcpy(o.diffuse, L.diffuse, 16); memcpy(o.specular, L.specular, 16); memcpy(o.ambient, L.ambient, 16);
       xform(L.position, o.pos, 1.f); o.pos[3] = float(L.type);
       xform(L.direction, o.dir, 0.f); o.dir[3] = L.range;
       o.att[0] = L.att0; o.att[1] = L.att1; o.att[2] = L.att2; o.att[3] = L.falloff;
-      o.spot[0] = cosf(L.theta * 0.5f); o.spot[1] = cosf(L.phi * 0.5f);
+      o.spot[0] = cosf(L.theta * 0.5f); o.spot[1] = cosf(L.phi * 0.5f); o.spot[2] = o.spot[3] = 0.f;
     }
   }
 
@@ -1735,10 +1747,10 @@ struct MetalGfx : Gfx {
       ensure_cb();
       // Borrowed pointers avoid 4x ARC retain/release churn per draw call (~400k-600k draws/5s); textures stay alive in `textures` / `EncCache`.
       __unsafe_unretained id<MTLTexture> tex[4];
-      for (int s = 0; s < 4; s++) tex[s] = (st.textures[s] && st.tss[s][1] != 1) ? get_texture(rt, st.textures[s]) : nil;
+      for (int s = 0; s < 4; s++) tex[s] = (st.textures[s] && st.tss[s][1] != 1) ? (__bridge id<MTLTexture>)get_texture_raw(rt, st.textures[s]) : nil;
       bool has[4] = {tex[0] != nil, tex[1] != nil, tex[2] != nil, tex[3] != nil};
       uint8_t has_mask = uint8_t((has[0] ? 1 : 0) | (has[1] ? 2 : 0) | (has[2] ? 4 : 0) | (has[3] ? 8 : 0));
-      __unsafe_unretained id<MTLRenderCommandEncoder> e = pass();
+      __unsafe_unretained id<MTLRenderCommandEncoder> e = (__bridge id<MTLRenderCommandEncoder>)pass_raw();
       EncCache& C = ec;
       apply_state(e, st, l.transformed);
       if (st.ps) {
@@ -1758,9 +1770,12 @@ struct MetalGfx : Gfx {
         if (st.rs[27]) g_blend_cnt++;
       }
       if (!C.have_vu || C.vu_gen != st.vu_gen || C.vu_xform != l.transformed) {
-        HVU vu; fill_vu(st, l, vu);
+        if (!C.have_vu || !l.transformed || !C.vu_xform || C.vu.vp[0] != w || C.vu.vp[1] != h) {
+          fill_vu(st, l, C.vu);
+          C.have_vu = true;
+          [e setVertexBytes:&C.vu length:sizeof C.vu atIndex:1];
+        }
         C.vu_gen = st.vu_gen; C.vu_xform = l.transformed;
-        if (!C.have_vu || memcmp(&vu, &C.vu, sizeof vu)) { C.vu = vu; C.have_vu = true; [e setVertexBytes:&vu length:sizeof vu atIndex:1]; }
       }
       if (vbuf == C.vbuf) [e setVertexBufferOffset:voff atIndex:0];
       else { C.vbuf = vbuf; [e setVertexBuffer:vbuf offset:voff atIndex:0]; }

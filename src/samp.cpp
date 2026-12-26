@@ -268,6 +268,29 @@ void samp_tick(Runtime& rt) {
         fprintf(stderr, "[samp] SP ped speech disabled (CPed::Say @ 0x5effe0)\n");
       }
     }
+    // Disable SP ped combat/punch speech (CAEPedSpeechAudioEntity::AddSayEvent @ 0x4e6550, thiscall, ret 0x1c).
+    {
+      uint8_t* add_say = rt.g.ptr(0x4e6550);
+      static const uint8_t kAddSayOrig[5] = {0xa1, 0x10, 0x1c, 0xb6, 0x00};
+      static const uint8_t kAddSayStub[5] = {0x33, 0xc0, 0xc2, 0x1c, 0x00};
+      if (!memcmp(add_say, kAddSayOrig, 5)) {
+        memcpy(add_say, kAddSayStub, 5);
+        rt.jit->invalidate();
+        fprintf(stderr, "[samp] SP ped AddSayEvent disabled (0x4e6550)\n");
+      }
+    }
+    // Disable SP crime registration (CWanted::RegisterCrime @ 0x562120, thiscall, ret 0x0c) so punching players or
+    // shooting never triggers singleplayer police scanner chatter. Server-driven PlayCrimeReport (0x4e7427) stays intact.
+    {
+      uint8_t* reg_crime = rt.g.ptr(0x562120);
+      static const uint8_t kRegOrig[6] = {0x51, 0xa0, 0x71, 0x91, 0x96, 0x00};
+      static const uint8_t kRegStub[3] = {0xc2, 0x0c, 0x00};
+      if (!memcmp(reg_crime, kRegOrig, 6)) {
+        memcpy(reg_crime, kRegStub, 3);
+        rt.jit->invalidate();
+        fprintf(stderr, "[samp] SP police crime scanner trigger disabled (0x562120)\n");
+      }
+    }
     // Guard CAEPedAudioEntity (0x4e7529) against NULL ped->m_pIntelligence ([esi+0x47c]):
     // remote/dummy peds in SA-MP can reach 0x4e7529 with m_pIntelligence == 0, which crashed at 0x6819d2 (NULL + 0x4).
     {

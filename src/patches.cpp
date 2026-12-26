@@ -102,8 +102,28 @@ API("saif", CMatrixMulVec, -3) {
   return out_p;
 });
 
+// Native Invert(const CMatrix& in, CMatrix& out) (gta_sa.exe 0x59b920, cdecl, returns out).
+// Replaces orthographic 3x4 x87 FPU matrix inversion in the JIT with native ARM64 math (safe for in == out).
+API("saif", CMatrixInvert, -2) {
+  uint32_t inp = rt.arg(0), outp = rt.arg(1);
+  if (inp < 0x10000 || outp < 0x10000) return outp;
+  const float* in = reinterpret_cast<const float*>(rt.g.ptr(inp));
+  float* out = reinterpret_cast<float*>(rt.g.ptr(outp));
+  float m00 = in[0], m01 = in[1], m02 = in[2];
+  float m10 = in[4], m11 = in[5], m12 = in[6];
+  float m20 = in[8], m21 = in[9], m22 = in[10];
+  float px = in[12], py = in[13], pz = in[14];
+  out[0] = m00; out[1] = m10; out[2] = m20;
+  out[4] = m01; out[5] = m11; out[6] = m21;
+  out[8] = m02; out[9] = m12; out[10] = m22;
+  out[12] = -((px * m00 + py * m01) + pz * m02);
+  out[13] = -((px * m10 + py * m11) + pz * m12);
+  out[14] = -((px * m20 + py * m21) + pz * m22);
+  return outp;
+});
+
 // Native CObjectPool::FindFromGtaPtr(CEntity* pEntity) (samp.dll 0.3.7-R5 +0x129d0, thiscall, ret 4).
-// Replaces O(1000) JIT linear scan over SA-MP objects with native ARM64 loop.
+// Uses a verified 64-slot direct-mapped cache so repeated entity lookups are O(1) instead of scanning 1..max_idx.
 API("saif", SampObjFindByGtaPtr, 1) {
   uint32_t pool = rt.cpu().reg(UC_X86_REG_ECX);
   uint32_t ent = rt.arg(0);
@@ -112,9 +132,19 @@ API("saif", SampObjFindByGtaPtr, 1) {
   if (max_idx < 1) return 0;
   if (max_idx > 2048) max_idx = 2048;
   const uint32_t* objs = reinterpret_cast<const uint32_t*>(rt.g.ptr(pool + 0xfa4));
+  static uint16_t cache_idx[64] = {};
+  uint32_t slot = (ent >> 4) & 63;
+  uint32_t ci = cache_idx[slot];
+  if (ci >= 1 && int32_t(ci) <= max_idx) {
+    uint32_t obj = objs[ci];
+    if (obj > 0x10000 && rt.g.at<uint32_t>(obj + 0x40) == ent) return obj;
+  }
   for (int32_t i = 1; i <= max_idx; i++) {
     uint32_t obj = objs[i];
-    if (obj > 0x10000 && rt.g.at<uint32_t>(obj + 0x40) == ent) return obj;
+    if (obj > 0x10000 && rt.g.at<uint32_t>(obj + 0x40) == ent) {
+      cache_idx[slot] = uint16_t(i);
+      return obj;
+    }
   }
   return 0;
 });
@@ -178,6 +208,14 @@ void apply_guest_patches(Runtime& rt) {
       uint32_t t = rt.make_thunk("saif", "RwMatrixMultiply");
       m[0] = 0xe9; uint32_t rel = t - (0x8572a0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] RwMatrixMultiply intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t inv_fn[] = {0x8b, 0x44, 0x24, 0x08, 0x33, 0xc9, 0x89, 0x48, 0x30, 0x89, 0x48, 0x34, 0x89, 0x48, 0x38};
+    uint8_t* m = rt.g.ptr(0x59b920);
+    if (!memcmp(m, inv_fn, sizeof inv_fn)) {
+      uint32_t t = rt.make_thunk("saif", "CMatrixInvert");
+      m[0] = 0xe9; uint32_t rel = t - (0x59b920 + 5); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] CMatrixInvert intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
     static const uint8_t matvec_fn[] = {0x83, 0xec, 0x0c, 0x8b, 0x44, 0x24, 0x14, 0x8b, 0x4c, 0x24, 0x18, 0xd9, 0x40, 0x20};

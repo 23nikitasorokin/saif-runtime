@@ -511,6 +511,7 @@ struct MetalGfx : Gfx {
     uint32_t stencil_ref = 0, cull = 0, fill = 0, bias[2] = {};
     MTLViewport vp{}; MTLScissorRect sc{};
     HVU vu; HFU fu;
+    uint64_t vu_gen = 0, fu_gen = 0; bool vu_xform = false; uint8_t fu_has_mask = 0;
     id<MTLBuffer> vbuf = nil;
     id<MTLTexture> tex[4] = {nil, nil, nil, nil};
     id<MTLSamplerState> smp[4] = {nil, nil, nil, nil}; uint32_t smp_key[4] = {};
@@ -1627,9 +1628,8 @@ struct MetalGfx : Gfx {
       // Borrowed pointers avoid 4x ARC retain/release churn per draw call (~400k-600k draws/5s); textures stay alive in `textures` / `EncCache`.
       __unsafe_unretained id<MTLTexture> tex[4];
       for (int s = 0; s < 4; s++) tex[s] = (st.textures[s] && st.tss[s][1] != 1) ? get_texture(rt, st.textures[s]) : nil;
-      HVU vu; fill_vu(st, l, vu);
       bool has[4] = {tex[0] != nil, tex[1] != nil, tex[2] != nil, tex[3] != nil};
-      HFU fu; fill_fu(st, has, fu);
+      uint8_t has_mask = uint8_t((has[0] ? 1 : 0) | (has[1] ? 2 : 0) | (has[2] ? 4 : 0) | (has[3] ? 8 : 0));
       id<MTLRenderCommandEncoder> e = pass();
       id<MTLRenderPipelineState> want_pso = nil; uint64_t pkey = fixed_function_psokey(st, has);
       EncCache& C = ec;
@@ -1641,12 +1641,20 @@ struct MetalGfx : Gfx {
         if (st.rs[27]) g_blend_cnt.fetch_add(1, std::memory_order_relaxed);
       }
       if (pkey != C.pso_key || !C.pso) { C.pso = want_pso ? want_pso : get_pso(st, has); C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
-      if (!C.have_vu || memcmp(&vu, &C.vu, sizeof vu)) { C.vu = vu; C.have_vu = true; [e setVertexBytes:&vu length:sizeof vu atIndex:1]; }
+      if (!C.have_vu || C.vu_gen != st.vu_gen || C.vu_xform != l.transformed) {
+        HVU vu; fill_vu(st, l, vu);
+        C.vu_gen = st.vu_gen; C.vu_xform = l.transformed;
+        if (!C.have_vu || memcmp(&vu, &C.vu, sizeof vu)) { C.vu = vu; C.have_vu = true; [e setVertexBytes:&vu length:sizeof vu atIndex:1]; }
+      }
       if (vbuf == C.vbuf) [e setVertexBufferOffset:voff atIndex:0];
       else { C.vbuf = vbuf; [e setVertexBuffer:vbuf offset:voff atIndex:0]; }
       if (st.ps) { bind_ps(rt, e, st, get_prog(st.ps), false); C.have_fu = false; }
       else {
-        if (!C.have_fu || memcmp(&fu, &C.fu, sizeof fu)) { C.fu = fu; C.have_fu = true; [e setFragmentBytes:&fu length:sizeof fu atIndex:1]; }
+        if (!C.have_fu || C.fu_gen != st.fu_gen || C.fu_has_mask != has_mask) {
+          HFU fu; fill_fu(st, has, fu);
+          C.fu_gen = st.fu_gen; C.fu_has_mask = has_mask;
+          if (!C.have_fu || memcmp(&fu, &C.fu, sizeof fu)) { C.fu = fu; C.have_fu = true; [e setFragmentBytes:&fu length:sizeof fu atIndex:1]; }
+        }
         for (int s = 0; s < 4; s++) {
           __unsafe_unretained id<MTLTexture> t = tex[s] ? tex[s] : white;
           if (t != C.tex[s]) { C.tex[s] = t; [e setFragmentTexture:t atIndex:s]; }

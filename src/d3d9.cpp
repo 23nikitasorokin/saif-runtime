@@ -659,15 +659,28 @@ static float* matrix_slot(uint32_t t) {
   if (t >= 256 && t < 260) return s.world[t - 256];
   return nullptr;
 }
-DEV(SetTransform, 2) { if (float* m = matrix_slot(rt.arg(1))) memcpy(m, rt.g.ptr(rt.arg(2)), 64); return 0; });
+DEV(SetTransform, 2) {
+  uint32_t t = rt.arg(1);
+  if (float* m = matrix_slot(t)) {
+    const void* src = rt.g.ptr(rt.arg(2));
+    if (memcmp(m, src, 64) != 0) {
+      memcpy(m, src, 64);
+      if (t == 2 || t == 3 || t == 256 || (t >= 16 && t < 20)) d3d_state().vu_gen++;
+    }
+  }
+  return 0;
+});
 DEV(GetTransform, 2) { if (float* m = matrix_slot(rt.arg(1))) memcpy(rt.g.ptr(rt.arg(2)), m, 64); return 0; });
 DEV(MultiplyTransform, 2) {
-  float* m = matrix_slot(rt.arg(1));
+  uint32_t t = rt.arg(1);
+  float* m = matrix_slot(t);
   if (!m) return 0;
   const float* b = reinterpret_cast<const float*>(rt.g.ptr(rt.arg(2)));
   float r[16];
   for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { r[i * 4 + j] = 0; for (int k = 0; k < 4; k++) r[i * 4 + j] += b[i * 4 + k] * m[k * 4 + j]; }
-  memcpy(m, r, 64); return 0;
+  memcpy(m, r, 64);
+  if (t == 2 || t == 3 || t == 256 || (t >= 16 && t < 20)) d3d_state().vu_gen++;
+  return 0;
 });
 DEV(SetViewport, 1) {
   uint32_t p = rt.arg(1); D3DState& s = d3d_state();
@@ -682,29 +695,72 @@ DEV(GetViewport, 1) {
   rt.g.at<uint32_t>(p + 8) = s.viewport[2]; rt.g.at<uint32_t>(p + 12) = s.viewport[3];
   memcpy(rt.g.ptr(p + 16), &s.viewport[4], 8); return 0;
 });
-DEV(SetMaterial, 1) { memcpy(&d3d_state().material, rt.g.ptr(rt.arg(1)), sizeof(D3DState::Material)); return 0; });
+DEV(SetMaterial, 1) {
+  D3DState& s = d3d_state();
+  const void* src = rt.g.ptr(rt.arg(1));
+  if (memcmp(&s.material, src, sizeof(D3DState::Material)) != 0) {
+    memcpy(&s.material, src, sizeof(D3DState::Material));
+    s.vu_gen++;
+  }
+  return 0;
+});
 DEV(GetMaterial, 1) { memcpy(rt.g.ptr(rt.arg(1)), &d3d_state().material, sizeof(D3DState::Material)); return 0; });
 DEV(SetLight, 2) {
   uint32_t i = rt.arg(1); if (i >= 8) return 0;
   const uint8_t* p = rt.g.ptr(rt.arg(2));
-  D3DState::Light& L = d3d_state().lights[i];
+  D3DState& s = d3d_state();
+  D3DState::Light& L = s.lights[i];
   bool en = L.enabled;
   L.type = *(uint32_t*)p; memcpy(L.diffuse, p + 4, 16); memcpy(L.specular, p + 20, 16); memcpy(L.ambient, p + 36, 16);
   memcpy(L.position, p + 52, 12); memcpy(L.direction, p + 64, 12);
   memcpy(&L.range, p + 76, 4); memcpy(&L.falloff, p + 80, 4); memcpy(&L.att0, p + 84, 4); memcpy(&L.att1, p + 88, 4);
   memcpy(&L.att2, p + 92, 4); memcpy(&L.theta, p + 96, 4); memcpy(&L.phi, p + 100, 4);
-  L.valid = true; L.enabled = en; return 0;
+  L.valid = true; L.enabled = en;
+  s.vu_gen++;
+  return 0;
 });
-DEV(LightEnable, 2) { if (rt.arg(1) < 8) d3d_state().lights[rt.arg(1)].enabled = rt.arg(2); return 0; });
+DEV(LightEnable, 2) {
+  uint32_t i = rt.arg(1);
+  if (i < 8) {
+    D3DState& s = d3d_state();
+    bool en = rt.arg(2) != 0;
+    if (s.lights[i].enabled != en) { s.lights[i].enabled = en; s.vu_gen++; }
+  }
+  return 0;
+});
 DEV(SetClipPlane, 2) { if (rt.arg(1) < 6) memcpy(d3d_state().clip_planes[rt.arg(1)], rt.g.ptr(rt.arg(2)), 16); return 0; });
-DEV(SetRenderState, 2) { if (rt.arg(1) < 256) d3d_state().rs[rt.arg(1)] = rt.arg(2); return 0; });
+DEV(SetRenderState, 2) {
+  uint32_t k = rt.arg(1), v = rt.arg(2);
+  if (k < 256) {
+    D3DState& s = d3d_state();
+    if (s.rs[k] != v) {
+      s.rs[k] = v;
+      if (k == 28 || k == 29 || (k >= 35 && k <= 38) || k == 137 || (k >= 139 && k <= 142) || (k >= 145 && k <= 148)) s.vu_gen++;
+      if (k == 15 || k == 24 || k == 25 || k == 28 || k == 29 || k == 34 || k == 35 || k == 60 || k == 140) s.fu_gen++;
+    }
+  }
+  return 0;
+});
 DEV(GetRenderState, 2) { rt.g.at<uint32_t>(rt.arg(2)) = rt.arg(1) < 256 ? d3d_state().rs[rt.arg(1)] : 0; return 0; });
 DEV(SetTexture, 2) { if (rt.arg(1) < 16) d3d_state().textures[rt.arg(1)] = obj_of(rt, rt.arg(2)); return 0; });
 DEV(GetTexture, 2) {
   uint32_t id = rt.arg(1) < 16 ? d3d_state().textures[rt.arg(1)] : 0;
   rt.g.at<uint32_t>(rt.arg(2)) = id ? objs()[id].com : 0; if (id) addref(rt, objs()[id].com); return 0;
 });
-DEV(SetTextureStageState, 3) { if (rt.arg(1) < 8 && rt.arg(2) < 33) d3d_state().tss[rt.arg(1)][rt.arg(2)] = rt.arg(3); return 0; });
+DEV(SetTextureStageState, 3) {
+  uint32_t stg = rt.arg(1), k = rt.arg(2), v = rt.arg(3);
+  if (stg < 8 && k < 33) {
+    D3DState& s = d3d_state();
+    if (s.tss[stg][k] != v) {
+      s.tss[stg][k] = v;
+      if (stg < 4) {
+        if (k == 11 || k == 24) s.vu_gen++;
+        if ((k >= 1 && k <= 6) || (k >= 26 && k <= 28)) s.fu_gen++;
+      }
+    }
+  }
+  return 0;
+});
 DEV(GetTextureStageState, 3) { rt.g.at<uint32_t>(rt.arg(3)) = (rt.arg(1) < 8 && rt.arg(2) < 33) ? d3d_state().tss[rt.arg(1)][rt.arg(2)] : 0; return 0; });
 DEV(SetSamplerState, 3) { uint32_t s = rt.arg(1); if (s < 16 && rt.arg(2) < 14) d3d_state().ss[s][rt.arg(2)] = rt.arg(3); return 0; });
 DEV(GetSamplerState, 3) { uint32_t s = rt.arg(1); rt.g.at<uint32_t>(rt.arg(3)) = (s < 16 && rt.arg(2) < 14) ? d3d_state().ss[s][rt.arg(2)] : 0; return 0; });
@@ -881,6 +937,7 @@ static void sb_copy(D3DState& dst, const D3DState& src, uint32_t type) {
     memcpy(dst.streams, src.streams, sizeof dst.streams); dst.index_buffer = src.index_buffer;
     memcpy(dst.viewport, src.viewport, sizeof dst.viewport); memcpy(dst.scissor, src.scissor, sizeof dst.scissor);
   }
+  dst.vu_gen++; dst.fu_gen++;
 }
 #define DIFF_COPY(field) if (memcmp(&a.field, &b.field, sizeof a.field)) memcpy(&dst.field, &b.field, sizeof dst.field);
 static void sb_apply_diff(D3DState& dst, const D3DState& a, const D3DState& b) {   // a = before, b = after recording
@@ -890,6 +947,7 @@ static void sb_apply_diff(D3DState& dst, const D3DState& a, const D3DState& b) {
   for (int i = 0; i < 16; i++) if (a.textures[i] != b.textures[i]) dst.textures[i] = b.textures[i];
   DIFF_COPY(vs) DIFF_COPY(ps) DIFF_COPY(vdecl) DIFF_COPY(fvf) DIFF_COPY(index_buffer) DIFF_COPY(viewport) DIFF_COPY(scissor) DIFF_COPY(material)
   DIFF_COPY(world) DIFF_COPY(view) DIFF_COPY(proj) DIFF_COPY(tex) DIFF_COPY(streams) DIFF_COPY(lights) DIFF_COPY(vs_const) DIFF_COPY(ps_const)
+  dst.vu_gen++; dst.fu_gen++;
 }
 DEV(CreateStateBlock, 2) {
   uint32_t id = new_obj(rt, D3DObj::StateBlock);

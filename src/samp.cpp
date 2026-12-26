@@ -521,6 +521,68 @@ void samp_tick(Runtime& rt) {
         rt.g.at<uint32_t>(kGameState) == 9 && (connected_at != 0 || dialog_open)) {
       g_samp_world_ready.store(true, std::memory_order_relaxed);
     }
+    // Configurable draw distance and streaming memory boost (0 disables each knob).
+    // Defaults: GTA_STREAM_MB=256 (vs vanilla 24.4 MB), GTA_DRAW_DIST=2.5 (vs vanilla max 1.8), GTA_FARCLIP=1800 (m).
+    if (rt.g.at<uint32_t>(kGameState) == 9) {
+      static bool dd_init = false, dd_logged = false;
+      static uint32_t cfg_stream_bytes = 0;
+      static float cfg_draw_dist = 0.f;
+      static float cfg_farclip = 0.f;
+      if (!dd_init) {
+        dd_init = true;
+        auto env_f = [](const char* k, float def) -> float {
+          const char* s = getenv(k);
+          return (s && *s) ? strtof(s, nullptr) : def;
+        };
+        float mb = env_f("GTA_STREAM_MB", 256.f);
+        if (mb > 0.f) {
+          if (mb < 64.f) mb = 64.f;
+          if (mb > 1024.f) mb = 1024.f;
+          cfg_stream_bytes = uint32_t(mb * 1024.f * 1024.f);
+        }
+        float dd = env_f("GTA_DRAW_DIST", 2.5f);
+        if (dd > 0.f) {
+          if (dd < 0.925f) dd = 0.925f;
+          if (dd > 5.0f) dd = 5.0f;
+          cfg_draw_dist = dd;
+        }
+        float fc = env_f("GTA_FARCLIP", 1800.f);
+        if (fc > 0.f) {
+          if (fc < 300.f) fc = 300.f;
+          if (fc > 4000.f) fc = 4000.f;
+          cfg_farclip = fc;
+        }
+      }
+      if (!dd_logged) {
+        dd_logged = true;
+        fprintf(stderr, "[draw] orig: stream=%.1fMB lodDist=%.2f farClip=%.1f fogStart=%.1f | target: stream=%.1fMB lodDist=%.2f farClip=%.1f\n",
+                rt.g.at<uint32_t>(0x8a5a80) / (1024.f * 1024.f),
+                rt.g.at<float>(0x8cd800),
+                rt.g.at<float>(0xb7c4f4),
+                rt.g.at<float>(0xb7c4f8),
+                cfg_stream_bytes / (1024.f * 1024.f),
+                cfg_draw_dist,
+                cfg_farclip);
+      }
+      if (cfg_stream_bytes && rt.g.at<uint32_t>(0x8a5a80) < cfg_stream_bytes) {
+        rt.g.at<uint32_t>(0x8a5a80) = cfg_stream_bytes;
+      }
+      if (rt.g.at<uint32_t>(0xb72914) == 0) {   // outdoors (interior 0) only
+        if (cfg_draw_dist > 0.f) {
+          rt.g.at<float>(0x8cd800) = cfg_draw_dist;   // CRenderer::ms_lodDistScale
+        }
+        if (cfg_farclip > 0.f) {
+          float& farc = rt.g.at<float>(0xb7c4f4);     // CTimeCycle::m_CurrentColours.m_fFarClip
+          float& fogs = rt.g.at<float>(0xb7c4f8);     // CTimeCycle::m_CurrentColours.m_fFogStart
+          if (farc > 100.f && farc < cfg_farclip) {
+            farc = cfg_farclip;
+          }
+          if (fogs > 50.f && fogs < cfg_farclip * 0.55f) {
+            fogs = cfg_farclip * 0.55f;
+          }
+        }
+      }
+    }
   }
   static uint32_t last = 0xffffffff;
   static uint64_t playing_since = 0;

@@ -12,6 +12,7 @@ extern "C" void objc_autoreleasePoolPop(void*);
 #include <mach/mach.h>
 #include <cstring>
 #include <algorithm>
+#include <arm_neon.h>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -26,7 +27,7 @@ extern "C" void objc_autoreleasePoolPop(void*);
 
 namespace gta {
 std::atomic<uint64_t> g_hud_gpu_us{0}, g_hud_gpu_n{0};
-std::atomic<uint64_t> g_ffs_cnt[8] = {}, g_blend_cnt{0};
+static uint64_t g_ffs_cnt[8] = {}, g_blend_cnt = 0;
 
 static const char* kShaderSrc = R"MSL(
 #include <metal_stdlib>
@@ -368,18 +369,18 @@ static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const 
       const uint8_t* cp = vsrc[l.col.stream] + size_t(first) * vstr[l.col.stream] + l.col.off;
       const uint8_t* u0 = vsrc[l.uv[0].stream] + size_t(first) * vstr[l.uv[0].stream] + l.uv[0].off;
       const uint32_t nst = vstr[l.nrm.stream], cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream];
+      const uint32x4_t zero = vdupq_n_u32(0);
       for (uint32_t i = 0; i < count; i++, pp += pst, np += nst, cp += cst, u0 += u0st) {
-        HVtx& o = out[i];
         uint32_t p0, p1, p2, n0, n1, n2, c0, ua, ub;
         memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4);
         memcpy(&n0, np, 4); memcpy(&n1, np + 4, 4); memcpy(&n2, np + 8, 4);
         memcpy(&c0, cp, 4); memcpy(&ua, u0, 4); memcpy(&ub, u0 + 4, 4);
-        uint32_t* w = reinterpret_cast<uint32_t*>(&o);
-        w[0] = p0; w[1] = p1; w[2] = p2; w[3] = 0x3f800000u;
-        w[4] = n0; w[5] = n1; w[6] = n2; w[7] = 0;
-        w[8] = c0; w[9] = 0;  w[10] = 0; w[11] = 0;
-        w[12] = ua; w[13] = ub; w[14] = 0; w[15] = 0;
-        w[16] = 0;  w[17] = 0;  w[18] = 0; w[19] = 0;
+        uint32_t* w = reinterpret_cast<uint32_t*>(&out[i]);
+        vst1q_u32(w + 0,  ((uint32x4_t){p0, p1, p2, 0x3f800000u}));
+        vst1q_u32(w + 4,  ((uint32x4_t){n0, n1, n2, 0}));
+        vst1q_u32(w + 8,  ((uint32x4_t){c0, 0,  0,  0}));
+        vst1q_u32(w + 12, ((uint32x4_t){ua, ub, 0,  0}));
+        vst1q_u32(w + 16, zero);
       }
       return;
     }
@@ -389,18 +390,18 @@ static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const 
       const uint8_t* u0 = vsrc[l.uv[0].stream] + size_t(first) * vstr[l.uv[0].stream] + l.uv[0].off;
       const uint8_t* u1 = vsrc[l.uv[1].stream] + size_t(first) * vstr[l.uv[1].stream] + l.uv[1].off;
       const uint32_t nst = vstr[l.nrm.stream], cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream], u1st = vstr[l.uv[1].stream];
+      const uint32x4_t zero = vdupq_n_u32(0);
       for (uint32_t i = 0; i < count; i++, pp += pst, np += nst, cp += cst, u0 += u0st, u1 += u1st) {
-        HVtx& o = out[i];
         uint32_t p0, p1, p2, n0, n1, n2, c0, ua, ub, uc, ud;
         memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4);
         memcpy(&n0, np, 4); memcpy(&n1, np + 4, 4); memcpy(&n2, np + 8, 4);
         memcpy(&c0, cp, 4); memcpy(&ua, u0, 4); memcpy(&ub, u0 + 4, 4); memcpy(&uc, u1, 4); memcpy(&ud, u1 + 4, 4);
-        uint32_t* w = reinterpret_cast<uint32_t*>(&o);
-        w[0] = p0; w[1] = p1; w[2] = p2; w[3] = 0x3f800000u;
-        w[4] = n0; w[5] = n1; w[6] = n2; w[7] = 0;
-        w[8] = c0; w[9] = 0;  w[10] = 0; w[11] = 0;
-        w[12] = ua; w[13] = ub; w[14] = uc; w[15] = ud;
-        w[16] = 0;  w[17] = 0;  w[18] = 0;  w[19] = 0;
+        uint32_t* w = reinterpret_cast<uint32_t*>(&out[i]);
+        vst1q_u32(w + 0,  ((uint32x4_t){p0, p1, p2, 0x3f800000u}));
+        vst1q_u32(w + 4,  ((uint32x4_t){n0, n1, n2, 0}));
+        vst1q_u32(w + 8,  ((uint32x4_t){c0, 0,  0,  0}));
+        vst1q_u32(w + 12, ((uint32x4_t){ua, ub, uc, ud}));
+        vst1q_u32(w + 16, zero);
       }
       return;
     }
@@ -408,17 +409,17 @@ static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const 
       const uint8_t* cp = vsrc[l.col.stream] + size_t(first) * vstr[l.col.stream] + l.col.off;
       const uint8_t* u0 = vsrc[l.uv[0].stream] + size_t(first) * vstr[l.uv[0].stream] + l.uv[0].off;
       const uint32_t cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream];
+      const uint32x4_t zero = vdupq_n_u32(0);
       for (uint32_t i = 0; i < count; i++, pp += pst, cp += cst, u0 += u0st) {
-        HVtx& o = out[i];
         uint32_t p0, p1, p2, c0, ua, ub;
         memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4);
         memcpy(&c0, cp, 4); memcpy(&ua, u0, 4); memcpy(&ub, u0 + 4, 4);
-        uint32_t* w = reinterpret_cast<uint32_t*>(&o);
-        w[0] = p0; w[1] = p1; w[2] = p2; w[3] = 0x3f800000u;
-        w[4] = 0;  w[5] = 0;  w[6] = 0;  w[7] = 0;
-        w[8] = c0; w[9] = 0;  w[10] = 0; w[11] = 0;
-        w[12] = ua; w[13] = ub; w[14] = 0; w[15] = 0;
-        w[16] = 0;  w[17] = 0;  w[18] = 0; w[19] = 0;
+        uint32_t* w = reinterpret_cast<uint32_t*>(&out[i]);
+        vst1q_u32(w + 0,  ((uint32x4_t){p0, p1, p2, 0x3f800000u}));
+        vst1q_u32(w + 4,  zero);
+        vst1q_u32(w + 8,  ((uint32x4_t){c0, 0,  0,  0}));
+        vst1q_u32(w + 12, ((uint32x4_t){ua, ub, 0,  0}));
+        vst1q_u32(w + 16, zero);
       }
       return;
     }
@@ -746,12 +747,12 @@ struct MetalGfx : Gfx {
   std::unordered_map<uint32_t, id<MTLSamplerState>> samplers;
   // Converted-vertex cache for static vertex buffers: one HVtx array per (first-stream VB, layout, stream bindings), rebuilt when a VB's version changes.
   struct VEntry { uint64_t key = 0; id<MTLBuffer> buf = nil; uint32_t vb[4] = {}, off[4] = {}, str[4] = {}; uint64_t ver[4] = {}, last_use = 0; uint32_t n = 0, count = 0; };
-  std::unordered_map<uint32_t, std::vector<VEntry>> vcache;
+  std::vector<std::vector<VEntry>> vcache;
   std::vector<HVtx> scratch;
   struct IEntry { id<MTLBuffer> buf = nil; uint64_t ver = ~0ull, last_use = 0; bool restart = false; };
   uint64_t cb_seq = 0; std::atomic<uint64_t> done_cb{0};   // command buffers started / completed: a cached buffer may be rewritten in place once its last user completed
   uint64_t n_cow = 0, n_full = 0, n_part = 0;
-  std::unordered_map<uint32_t, IEntry> icache;
+  std::vector<IEntry> icache;
 
   bool create_device(Runtime&, uint32_t W, uint32_t H, bool, uint32_t, bool vsync) override {
     @autoreleasepool {
@@ -1579,6 +1580,7 @@ struct MetalGfx : Gfx {
         count = std::min(count, vcnt[s]);
       }
       if (stat) {
+        if (vbs[0] >= vcache.size()) vcache.resize(size_t(vbs[0]) + 1);
         auto& list = vcache[vbs[0]];
         VEntry* ent = nullptr;
         for (auto& e2 : list) if (e2.key == key) { ent = &e2; break; }
@@ -1618,6 +1620,7 @@ struct MetalGfx : Gfx {
         if (dc.indexed) ok = dc.num_verts > 0 && uint64_t(dc.base_vertex) + dc.min_index + dc.num_verts <= ent->count;
         else ok = uint64_t(dc.base_vertex) + icount <= ent->count;
         if (ok && ib) {
+          if (st.index_buffer >= icache.size()) icache.resize(size_t(st.index_buffer) + 1);
           IEntry& ie = icache[st.index_buffer];
           const uint8_t* ip = (const uint8_t*)rt.g.ptr(ib->data);
           const uint32_t isz = ib32 ? 4 : 2;
@@ -1715,9 +1718,8 @@ struct MetalGfx : Gfx {
       apply_state(e, st, l.transformed);
       if (st.ps) { SProg* pp = get_prog(st.ps); if (!pp) { skipped_shader++; return; } pkey = spso_key(st, 0, st.ps, 0, nullptr); want_pso = get_spso(st, pkey, nullptr, pp, nullptr, nullptr); pkey |= 1ull << 63; }
       else {
-        extern std::atomic<uint64_t> g_ffs_cnt[8], g_blend_cnt;
-        g_ffs_cnt[(pkey >> 59) & 7].fetch_add(1, std::memory_order_relaxed);
-        if (st.rs[27]) g_blend_cnt.fetch_add(1, std::memory_order_relaxed);
+        g_ffs_cnt[(pkey >> 59) & 7]++;
+        if (st.rs[27]) g_blend_cnt++;
       }
       if (pkey != C.pso_key || !C.pso) { C.pso = want_pso ? want_pso : get_pso(st, has); C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
       if (!C.have_vu || C.vu_gen != st.vu_gen || C.vu_xform != l.transformed) {
@@ -1878,9 +1880,8 @@ struct MetalGfx : Gfx {
             tel_last_cpu = cpu;
           }
           uint64_t d_now = drawn, s_now = skipped_rt + skipped_shader + skipped_other;
-          extern std::atomic<uint64_t> g_ffs_cnt[8], g_blend_cnt;
-          uint64_t vc[8]; for (int i = 0; i < 8; i++) vc[i] = g_ffs_cnt[i].exchange(0, std::memory_order_relaxed);
-          uint64_t bc = g_blend_cnt.exchange(0, std::memory_order_relaxed);
+          uint64_t vc[8]; for (int i = 0; i < 8; i++) { vc[i] = g_ffs_cnt[i]; g_ffs_cnt[i] = 0; }
+          uint64_t bc = g_blend_cnt; g_blend_cnt = 0;
           fprintf(stderr, "[telemetry] fps=%.1f frames=%zu p50=%.2fms p95=%.2fms p99=%.2fms cpu=%.2fms gpu=%.2fms nd=%.1fms sem=%.1fms draws=%llu skipped=%llu blend=%llu ffs=[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]\n",
                   double(tel_samples.size()) / tel_dt, tel_samples.size(),
                   pct(0.50), pct(0.95), pct(0.99), cpu_ms, tel_last_gpu,
@@ -1964,7 +1965,7 @@ struct MetalGfx : Gfx {
     }
   }
 
-  void release_object(uint32_t id) override { if (id < textures.size()) textures[id] = Tex(); vcache.erase(id); icache.erase(id); rawvb.erase(id); rawib.erase(id); sprogs.erase(id); }
+  void release_object(uint32_t id) override { if (id < textures.size()) textures[id] = Tex(); if (id < vcache.size()) vcache[id].clear(); if (id < icache.size()) icache[id] = IEntry(); rawvb.erase(id); rawib.erase(id); sprogs.erase(id); }
 };
 
 void gfx_metal_install() { set_gfx(std::unique_ptr<Gfx>(new MetalGfx())); }

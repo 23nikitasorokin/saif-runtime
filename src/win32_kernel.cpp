@@ -580,6 +580,13 @@ API("kernel32", CreateFileA, 7) {
   struct stat st; fstat(fd, &st);
   if (S_ISDIR(st.st_mode)) { close(fd); set_err(rt, 5); return INVALID_HANDLE; }
   if (getenv("GTA_TRACE_FILES")) fprintf(stderr, "[file] open %s -> %s (%s)\n", name.c_str(), host.c_str(), write ? "rw" : "ro");
+  if (static const bool prof_files = getenv("GTA_PROF") != nullptr; prof_files) {
+    static uint32_t seen_opens = 0, logged_opens = 0;
+    if (++seen_opens > 1500 && logged_opens < 12) {
+      logged_opens++;
+      fprintf(stderr, "[prof-file] #%u %s (disp=%u, write=%d) -> %s\n", seen_opens, name.c_str(), disp, write ? 1 : 0, host.c_str());
+    }
+  }
   if (const char* sf = getenv("GTA_STACK_ON_FILE"); sf && name.find(sf) != std::string::npos) {   // dev: guest return addresses on the stack at this open
     uint32_t sp = rt.cpu().esp(); fprintf(stderr, "[file]   stack:");
     for (int i = 0; i < 300; i++) { uint32_t v = rt.g.at<uint32_t>(sp + 4 * i); if (v >= 0x401000 && v < 0x857000) fprintf(stderr, " %x", v); }

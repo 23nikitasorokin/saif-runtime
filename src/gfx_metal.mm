@@ -800,7 +800,9 @@ struct MetalGfx : Gfx {
 
   void ensure_cb() {
     if (cb) return;
+    auto st0 = std::chrono::steady_clock::now();
     dispatch_semaphore_wait(pool_sem, DISPATCH_TIME_FOREVER);
+    sem_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - st0).count());
     pool_cur = (pool_cur + 1) % 3; pool_used = 0;
     cb = [queue commandBuffer];
     dispatch_semaphore_t sem = pool_sem;
@@ -1740,6 +1742,7 @@ struct MetalGfx : Gfx {
   // Keep splash_show's final frame (black) from wiping out our splash texture while SA-MP shows a white pre-connect buffer.
   id<MTLTexture> splash_cover_tex = nil;
   void* frame_pool = nullptr;
+  uint64_t sem_wait_us = 0, nd_wait_us = 0;
   void present(Runtime&) override {
     struct PopPool { void*& p; ~PopPool() { if (p) { objc_autoreleasePoolPop(p); p = nullptr; } } } _pop_frame{frame_pool};
     @autoreleasepool {
@@ -1799,7 +1802,9 @@ struct MetalGfx : Gfx {
       if (layer && cb && !skip_present) {
         uint32_t dw, dh; platform_drawable_size(&dw, &dh);
         if (layer.drawableSize.width != dw || layer.drawableSize.height != dh) layer.drawableSize = CGSizeMake(dw, dh);
+        auto nt0 = std::chrono::steady_clock::now();
         id<CAMetalDrawable> dr = [layer nextDrawable];
+        nd_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - nt0).count());
         if (dr) {
           MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
           rp.colorAttachments[0].texture = dr.texture;
@@ -1868,13 +1873,15 @@ struct MetalGfx : Gfx {
           extern std::atomic<uint64_t> g_ffs_cnt[8], g_blend_cnt;
           uint64_t vc[8]; for (int i = 0; i < 8; i++) vc[i] = g_ffs_cnt[i].exchange(0, std::memory_order_relaxed);
           uint64_t bc = g_blend_cnt.exchange(0, std::memory_order_relaxed);
-          fprintf(stderr, "[telemetry] fps=%.1f frames=%zu p50=%.2fms p95=%.2fms p99=%.2fms cpu=%.2fms gpu=%.2fms draws=%llu skipped=%llu blend=%llu ffs=[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]\n",
+          fprintf(stderr, "[telemetry] fps=%.1f frames=%zu p50=%.2fms p95=%.2fms p99=%.2fms cpu=%.2fms gpu=%.2fms nd=%.1fms sem=%.1fms draws=%llu skipped=%llu blend=%llu ffs=[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]\n",
                   double(tel_samples.size()) / tel_dt, tel_samples.size(),
                   pct(0.50), pct(0.95), pct(0.99), cpu_ms, tel_last_gpu,
+                  nd_wait_us / 1000.0, sem_wait_us / 1000.0,
                   (unsigned long long)(d_now - tel_drawn_prev), (unsigned long long)(s_now - tel_skip_prev),
                   (unsigned long long)bc,
                   (unsigned long long)vc[0], (unsigned long long)vc[1], (unsigned long long)vc[2], (unsigned long long)vc[3],
                   (unsigned long long)vc[4], (unsigned long long)vc[5], (unsigned long long)vc[6], (unsigned long long)vc[7]);
+          nd_wait_us = 0; sem_wait_us = 0;
           tel_drawn_prev = d_now; tel_skip_prev = s_now;
           tel_samples.clear();
           last_tel = now;

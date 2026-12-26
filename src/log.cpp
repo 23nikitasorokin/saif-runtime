@@ -107,7 +107,7 @@ void header() {
   char ts[64]; strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", localtime(&t));
   char mem[32]; uint64_t m = 0; size_t sz = sizeof m; sysctlbyname("hw.memsize", &m, &sz, nullptr, 0);
   snprintf(mem, sizeof mem, "%llu GB", (unsigned long long)(m >> 30));
-  fprintf(stderr, "=== Saif Runtime %s | %s ===\nmacOS %s | %s | %s | %s\n", SAIF_VERSION, ts, sysctl_str("kern.osproductversion").c_str(), sysctl_str("machdep.cpu.brand_string").c_str(), sysctl_str("hw.model").c_str(), mem);
+  fprintf(stderr, "=== Saif Runtime %s (%s) | %s ===\nmacOS %s | %s | %s | %s\n", SAIF_VERSION, SAIF_GIT_HASH, ts, sysctl_str("kern.osproductversion").c_str(), sysctl_str("machdep.cpu.brand_string").c_str(), sysctl_str("hw.model").c_str(), mem);
   for (char** e = environ; e && *e; e++)
     if (!strncmp(*e, "GTA_", 4) || !strncmp(*e, "SAIF_", 5)) fprintf(stderr, "env %s\n", *e);
   fflush(stderr);
@@ -149,13 +149,20 @@ void log_game_info(const std::string& game_dir) {
 void log_start(const std::string& support_dir) {
   g_home = getenv("HOME") ? getenv("HOME") : "";
   g_dir = support_dir + "/logs";
-  g_path = g_dir + "/saif-runtime-log.txt";
+  std::string sessions_dir = g_dir + "/sessions";
+  std::string latest = g_dir + "/saif-runtime-log.txt";
   mkdir(support_dir.c_str(), 0755);
   mkdir(g_dir.c_str(), 0755);
-  auto name = [&](int i) { return i ? g_dir + "/saif-runtime-log." + std::to_string(i) + ".txt" : g_path; };
-  for (int i = kKeep - 1; i > 0; i--) rename(name(i - 1).c_str(), name(i).c_str());
-  g_log_fd = open(g_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  mkdir(sessions_dir.c_str(), 0755);
+  time_t now = time(nullptr);
+  char ts[32]; strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", localtime(&now));
+  g_path = sessions_dir + "/saif-" + ts + "-" + SAIF_GIT_HASH + ".log";
+  g_log_fd = open(g_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (g_log_fd < 0) return;
+  // Keep saif-runtime-log.txt pointing at the active session log for convenience while retaining every session in logs/sessions/.
+  unlink(latest.c_str());
+  std::string rel = std::string("sessions/saif-") + ts + "-" + SAIF_GIT_HASH + ".log";
+  symlink(rel.c_str(), latest.c_str());
   int pfd[2];
   if (pipe(pfd)) return;
   g_orig_err = dup(2);

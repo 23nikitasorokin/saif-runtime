@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_metal.h>
 #import <Cocoa/Cocoa.h>
+#import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
@@ -129,6 +130,68 @@ static void agent_ui_create() {
   agent_ui_refresh();
 }
 
+static NSTextField* g_fps_label = nil;
+static bool g_fps_visible = true;
+static void fps_ui_create() {
+  static const bool enabled = !getenv("SAIF_FPS_HUD") || strcmp(getenv("SAIF_FPS_HUD"), "0") != 0;
+  if (!enabled) return;
+  NSWindow* w = (NSWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+  if (!w) return;
+  NSView* cv = w.contentView;
+  NSRect b = cv.bounds;
+  CGFloat W = 220, H = 22;
+  g_fps_label = [[NSTextField alloc] initWithFrame:NSMakeRect(10, b.size.height - H - 10, W, H)];
+  g_fps_label.editable = NO; g_fps_label.bordered = NO; g_fps_label.selectable = NO;
+  g_fps_label.drawsBackground = YES;
+  g_fps_label.backgroundColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.62];
+  g_fps_label.textColor = [NSColor colorWithCalibratedRed:0.85 green:1.0 blue:0.85 alpha:1.0];
+  g_fps_label.alignment = NSTextAlignmentCenter;
+  g_fps_label.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
+  g_fps_label.wantsLayer = YES;
+  g_fps_label.layer.cornerRadius = 5;
+  g_fps_label.stringValue = [NSString stringWithFormat:@"Saif %s (%s)", SAIF_VERSION, SAIF_GIT_HASH];
+  g_fps_label.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
+  [cv addSubview:g_fps_label positioned:NSWindowAbove relativeTo:nil];
+}
+static void fps_ui_toggle() {
+  g_fps_visible = !g_fps_visible;
+  if (g_fps_label) dispatch_async(dispatch_get_main_queue(), ^{ g_fps_label.hidden = !g_fps_visible; });
+}
+void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms) {
+  if (!g_fps_label || !g_fps_visible) return;
+  NSString* txt = gpu_ms > 0.0f
+    ? [NSString stringWithFormat:@"%.0f FPS  %.1fms  GPU %.1fms", fps, frame_ms, gpu_ms]
+    : [NSString stringWithFormat:@"%.0f FPS  %.1fms", fps, frame_ms];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (g_fps_label) g_fps_label.stringValue = txt;
+  });
+}
+void platform_draw_splash_label(uint8_t* rgba, int w, int h, const char* text) {
+  if (!rgba || w <= 0 || h <= 0 || !text || !*text) return;
+  @autoreleasepool {
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(rgba, (size_t)w, (size_t)h, 8, (size_t)w * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return;
+    CGFloat fontSize = std::max<CGFloat>(16.0, h * 0.024);
+    NSFont* font = [NSFont monospacedSystemFontOfSize:fontSize weight:NSFontWeightMedium];
+    NSColor* fg = [NSColor colorWithCalibratedWhite:0.86 alpha:0.92];
+    NSDictionary* attrs = @{NSFontAttributeName: font, NSForegroundColorAttributeName: fg};
+    NSString* str = [NSString stringWithUTF8String:text];
+    NSAttributedString* astr = [[NSAttributedString alloc] initWithString:str attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)astr);
+    CGRect bounds = CTLineGetBoundsWithOptions(line, 0);
+    CGFloat padX = std::max<CGFloat>(18.0, w * 0.015);
+    CGFloat padY = std::max<CGFloat>(16.0, h * 0.024);
+    CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+    CGContextSetTextPosition(ctx, w - bounds.size.width - padX, padY);
+    CTLineDraw(line, ctx);
+    CFRelease(line);
+    CGContextRelease(ctx);
+  }
+}
+
 // Usable area of a display (below the menu bar and Dock) and the client size a window can have there once its borders are subtracted.
 // Before the window exists the title bar is assumed to be 28 points.
 static bool usable_client_area(SDL_DisplayID d, SDL_Rect* u, int* left, int* top, int* cw, int* ch) {
@@ -159,6 +222,7 @@ void platform_set_window_size(uint32_t w, uint32_t h, bool) {
     SDL_SetWindowRelativeMouseMode(g_window, true);
     SDL_StartTextInput(g_window);
     if (devserver_enabled()) agent_ui_create();
+    fps_ui_create();
   }
   // The game always opens as a window that fills the usable area of the display (any resolution, the desktop's own included);
   // Alt+Enter toggles borderless fullscreen by hand until the next resolution change.
@@ -337,6 +401,7 @@ void platform_pump() {
         bool down = e.type == SDL_EVENT_KEY_DOWN;
         int sc = e.key.scancode;
         if (down && !e.key.repeat && sc == SDL_SCANCODE_L && (e.key.mod & SDL_KMOD_GUI) && devserver_enabled()) { set_agent_lock(true); break; }
+        if (down && !e.key.repeat && sc == SDL_SCANCODE_F && (e.key.mod & SDL_KMOD_GUI)) { fps_ui_toggle(); break; }
         if (down && !e.key.repeat && sc == SDL_SCANCODE_RETURN && (e.key.mod & SDL_KMOD_ALT)) {  // Alt+Enter: toggle fullscreen
           g_fullscreen = !g_fullscreen;
           SDL_SetWindowFullscreen(g_window, g_fullscreen);

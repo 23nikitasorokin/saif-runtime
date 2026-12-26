@@ -22,6 +22,7 @@
 #include "win32.h"
 
 namespace gta {
+std::atomic<uint64_t> g_hud_gpu_us{0}, g_hud_gpu_n{0};
 
 static const char* kShaderSrc = R"MSL(
 #include <metal_stdlib>
@@ -660,8 +661,19 @@ struct MetalGfx : Gfx {
     uint64_t seq = ++cb_seq;
     std::atomic<uint64_t>* done = &done_cb;
     static const bool gstats = getenv("GTA_GFX_STATS") != nullptr;
+    extern std::atomic<uint64_t> g_hud_gpu_us, g_hud_gpu_n;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
-      if (gstats) { static std::atomic<uint64_t> us{0}, n{0}; us += uint64_t((c.GPUEndTime - c.GPUStartTime) * 1e6); if (++n % 300 == 0) fprintf(stderr, "[metal-gpu] %.2f ms of GPU time per command buffer (%llu)\n", double(us.exchange(0)) / 300000.0, (unsigned long long)n.load()); }
+      double dt = c.GPUEndTime - c.GPUStartTime;
+      if (dt > 0.0 && dt < 5.0) {
+        uint64_t us_now = uint64_t(dt * 1e6);
+        g_hud_gpu_us.fetch_add(us_now, std::memory_order_relaxed);
+        g_hud_gpu_n.fetch_add(1, std::memory_order_relaxed);
+        if (gstats) {
+          static std::atomic<uint64_t> us{0}, n{0};
+          us += us_now;
+          if (++n % 300 == 0) fprintf(stderr, "[metal-gpu] %.2f ms of GPU time per command buffer (%llu)\n", double(us.exchange(0)) / 300000.0, (unsigned long long)n.load());
+        }
+      }
       uint64_t d = done->load(); while (d < seq && !done->compare_exchange_weak(d, seq)) {} dispatch_semaphore_signal(sem); }];
   }
 
@@ -1566,6 +1578,53 @@ struct MetalGfx : Gfx {
       // frame and leave scrolled lines behind as ghosts. Treat the backbuffer as discarded after present there; singleplayer keeps its contents.
       if (static const bool samp = samp_enabled(); samp) { pend_clear_c = true; pend_color = MTLClearColorMake(0, 0, 0, 1); }
       if (dbg_draws && frames % 120 == 0) { fprintf(stderr, "[draws] frame %llu:", (unsigned long long)frames); for (auto& kv : dbg_cnt) fprintf(stderr, " tgt%u=%llu", kv.first, (unsigned long long)kv.second); fprintf(stderr, "\n"); dbg_cnt.clear(); }
+      // Live FPS HUD (native NSView pill, updated ~2 Hz) + compact 5s telemetry (p50/p95/p99, CPU, GPU, draws).
+      {
+        using clk = std::chrono::steady_clock;
+        static clk::time_point last_ft = clk::now(), last_hud = clk::now(), last_tel = clk::now();
+        static uint64_t hud_frames = 0, tel_drawn_prev = 0, tel_skip_prev = 0;
+        static double tel_last_cpu = 0.0;
+        static float tel_last_gpu = 0.0f;
+        static std::vector<float> tel_samples;
+        clk::time_point now = clk::now();
+        float ft_ms = std::chrono::duration<float, std::milli>(now - last_ft).count();
+        last_ft = now;
+        if (ft_ms > 0.01f && ft_ms < 2000.0f) tel_samples.push_back(ft_ms);
+        hud_frames++;
+        double hud_dt = std::chrono::duration<double>(now - last_hud).count();
+        if (hud_dt >= 0.5) {
+          extern std::atomic<uint64_t> g_hud_gpu_us, g_hud_gpu_n;
+          float fps = float(hud_frames / hud_dt);
+          float avg_ms = hud_frames ? float(hud_dt * 1000.0 / hud_frames) : 0.0f;
+          uint64_t gn = g_hud_gpu_n.exchange(0, std::memory_order_relaxed);
+          uint64_t gu = g_hud_gpu_us.exchange(0, std::memory_order_relaxed);
+          if (gn) tel_last_gpu = float(double(gu) / (double(gn) * 1000.0));
+          platform_set_fps_hud(fps, avg_ms, tel_last_gpu);
+          hud_frames = 0;
+          last_hud = now;
+        }
+        static const bool tel_on = !getenv("SAIF_TELEMETRY") || strcmp(getenv("SAIF_TELEMETRY"), "0") != 0;
+        double tel_dt = std::chrono::duration<double>(now - last_tel).count();
+        if (tel_on && tel_dt >= 5.0 && !tel_samples.empty()) {
+          std::sort(tel_samples.begin(), tel_samples.end());
+          auto pct = [&](double q) { return tel_samples[std::min(tel_samples.size() - 1, size_t(q * (tel_samples.size() - 1)))]; };
+          double cpu_ms = 0.0;
+          thread_basic_info_data_t ti; mach_msg_type_number_t tic = THREAD_BASIC_INFO_COUNT;
+          if (thread_info(mach_thread_self(), THREAD_BASIC_INFO, (thread_info_t)&ti, &tic) == KERN_SUCCESS) {
+            double cpu = ti.user_time.seconds + ti.user_time.microseconds * 1e-6 + ti.system_time.seconds + ti.system_time.microseconds * 1e-6;
+            cpu_ms = (cpu - tel_last_cpu) * 1000.0 / double(tel_samples.size());
+            tel_last_cpu = cpu;
+          }
+          uint64_t d_now = drawn, s_now = skipped_rt + skipped_shader + skipped_other;
+          fprintf(stderr, "[telemetry] fps=%.1f frames=%zu p50=%.2fms p95=%.2fms p99=%.2fms cpu=%.2fms gpu=%.2fms draws=%llu skipped=%llu\n",
+                  double(tel_samples.size()) / tel_dt, tel_samples.size(),
+                  pct(0.50), pct(0.95), pct(0.99), cpu_ms, tel_last_gpu,
+                  (unsigned long long)(d_now - tel_drawn_prev), (unsigned long long)(s_now - tel_skip_prev));
+          tel_drawn_prev = d_now; tel_skip_prev = s_now;
+          tel_samples.clear();
+          last_tel = now;
+        }
+      }
       if (++frames % 300 == 0 && getenv("GTA_GFX_STATS")) {
         static double last_cpu = 0;   // main-thread CPU time (user+system) per frame since the last report: the real per-frame cost, excluding waits
         thread_basic_info_data_t ti; mach_msg_type_number_t tic = THREAD_BASIC_INFO_COUNT;

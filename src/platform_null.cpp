@@ -8,6 +8,8 @@ void platform_drawable_size(uint32_t* w, uint32_t* h) { *w = 800; *h = 600; }
 bool platform_quit_requested() { return false; }
 void platform_window_fill_size(uint32_t* w, uint32_t* h) { *w = 1920; *h = 1080; }
 void platform_desktop_size(uint32_t* w, uint32_t* h) { *w = 1920; *h = 1080; }
+void platform_draw_splash_label(uint8_t*, int, int, const char*) {}
+void platform_set_fps_hud(float, float, float) {}
 void platform_game_clip_cursor(bool) {}
 void platform_game_set_cursor_pos(int, int) {}
 void platform_clipboard_set(const std::string&) {}

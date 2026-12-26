@@ -78,26 +78,15 @@ void splash_show() {
     }
   }
   stbi_image_free(src);
+  char ver[128];
+  snprintf(ver, sizeof ver, "Saif v%s (%s)", SAIF_VERSION, SAIF_GIT_HASH);
+  platform_draw_splash_label(base.data(), cw, ch, ver);
 
-  // Arbitrary progress: 7-15 s, advancing in uneven bursts with short stalls so it reads like real loading.
-  srand(unsigned(std::chrono::steady_clock::now().time_since_epoch().count()));
-  auto rnd = [] { return rand() / float(RAND_MAX); };
-  const double t_in = 0.4, t_load = 7.0 + 8.0 * rnd(), t_fill = 0.3, t_out = 0.6;
-  const int knots = 7;
-  float kp[knots + 1], kt[knots + 1];   // progress and time knots, both monotone 0..1
-  kp[0] = kt[0] = 0; kp[knots] = kt[knots] = 1;
-  for (int i = 1; i < knots; i++) { kp[i] = kp[i - 1] + (1 - kp[i - 1]) * (0.1f + 0.35f * rnd()); kt[i] = kt[i - 1] + (1 - kt[i - 1]) * (0.1f + 0.35f * rnd()); }
-  auto progress = [&](double u) {
-    u = std::clamp(u, 0.0, 1.0);
-    for (int i = 0; i < knots; i++) if (u <= kt[i + 1]) {
-      double l = kt[i + 1] > kt[i] ? (u - kt[i]) / (kt[i + 1] - kt[i]) : 1;
-      l = l * l * (3 - 2 * l);
-      return double(kp[i]) + (kp[i + 1] - kp[i]) * l;
-    }
-    return 1.0;
-  };
-  const int bar_h = std::max(4, ch / 150), track = 28;   // bar thickness; dim full-width track behind it
+  // Crisp fast splash (~0.75 s total) instead of the old fake 7-15 s random stall.
+  const double t_in = 0.2, t_load = 0.3, t_fill = 0.05, t_out = 0.2;
   const double total = t_in + t_load + t_fill + t_out;
+  auto progress = [&](double u) { return std::clamp(u, 0.0, 1.0); };
+  const int bar_h = std::max(4, ch / 150), track = 28;   // bar thickness; dim full-width track behind it
   auto t0 = std::chrono::steady_clock::now();
   for (;;) {
     double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

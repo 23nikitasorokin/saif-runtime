@@ -1,6 +1,7 @@
 // Small in-memory patches applied to the guest image after it is loaded (the game install is never modified on disk).
 // Every patch checks the original bytes first, so a different gta_sa.exe build is left alone.
 #include <arm_neon.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -98,6 +99,50 @@ API("saif", CMatrixMulVec, -3) {
   float ox = (m[8]  * vz + m[4] * vy) + m[0] * vx + m[12];
   float oy = (m[9]  * vz + m[5] * vy) + m[1] * vx + m[13];
   float oz = (m[10] * vz + m[6] * vy) + m[2] * vx + m[14];
+  out[0] = ox; out[1] = oy; out[2] = oz;
+  return out_p;
+});
+
+// Native CQuaternion Slerp angle/inv_sin helper (gta_sa.exe 0x4d00e0, cdecl q1, q2, out_theta, out_inv_sin).
+// Replaces x87 FPU dot + acos + fsin + fdiv called per bone for every ped in City Hall.
+API("saif", QuatAngleInvSin, -4) {
+  uint32_t q1p = rt.arg(0), q2p = rt.arg(1), tp = rt.arg(2), sp = rt.arg(3);
+  if (q1p < 0x10000 || q2p < 0x10000 || tp < 0x10000 || sp < 0x10000) return 0;
+  const float* q1 = reinterpret_cast<const float*>(rt.g.ptr(q1p));
+  const float* q2 = reinterpret_cast<const float*>(rt.g.ptr(q2p));
+  float dot = ((q1[3] * q2[3] + q1[2] * q2[2]) + q1[1] * q2[1]) + q1[0] * q2[0];
+  if (dot >= 1.0f) dot = 1.0f;
+  float theta = acosf(dot);
+  *reinterpret_cast<float*>(rt.g.ptr(tp)) = theta;
+  float s = sinf(theta);
+  *reinterpret_cast<float*>(rt.g.ptr(sp)) = (s == 0.0f) ? 0.0f : (1.0f / s);
+  return 0;
+});
+
+// Native CVector::Normalise (gta_sa.exe 0x59c910, thiscall, ecx = CVector*, ret 0).
+API("saif", CVectorNormalise, 0) {
+  uint32_t vp = rt.cpu().reg(UC_X86_REG_ECX);
+  if (vp < 0x10000) return 0;
+  float* v = reinterpret_cast<float*>(rt.g.ptr(vp));
+  float x = v[0], y = v[1], z = v[2];
+  float len_sq = x * x + y * y + z * z;
+  if (!(len_sq > 0.0f)) { v[0] = 1.0f; return 0; }
+  float inv = 1.0f / sqrtf(len_sq);
+  v[0] = x * inv; v[1] = y * inv; v[2] = z * inv;
+  return 0;
+});
+
+// Native Multiply3x3(CVector* out, const CVector* v, const CMatrix* m) (gta_sa.exe 0x59c810, cdecl, returns out).
+API("saif", Multiply3x3VecMat, -3) {
+  uint32_t out_p = rt.arg(0), vp = rt.arg(1), mp = rt.arg(2);
+  if (out_p < 0x10000 || vp < 0x10000 || mp < 0x10000) return out_p;
+  const float* v = reinterpret_cast<const float*>(rt.g.ptr(vp));
+  const float* m = reinterpret_cast<const float*>(rt.g.ptr(mp));
+  float* out = reinterpret_cast<float*>(rt.g.ptr(out_p));
+  float vx = v[0], vy = v[1], vz = v[2];
+  float ox = (m[1] * vy + m[2] * vz) + m[0] * vx;
+  float oy = (m[5] * vy + m[4] * vx) + m[6] * vz;
+  float oz = (m[9] * vy + m[8] * vx) + m[10] * vz;
   out[0] = ox; out[1] = oy; out[2] = oz;
   return out_p;
 });
@@ -208,6 +253,30 @@ void apply_guest_patches(Runtime& rt) {
       uint32_t t = rt.make_thunk("saif", "RwMatrixMultiply");
       m[0] = 0xe9; uint32_t rel = t - (0x8572a0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] RwMatrixMultiply intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t qsin_fn[] = {0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0xd9, 0x40, 0x0c, 0xd8, 0x49, 0x0c};
+    uint8_t* m = rt.g.ptr(0x4d00e0);
+    if (!memcmp(m, qsin_fn, sizeof qsin_fn)) {
+      uint32_t t = rt.make_thunk("saif", "QuatAngleInvSin");
+      m[0] = 0xe9; uint32_t rel = t - (0x4d00e0 + 5); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] QuatAngleInvSin intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t norm_fn[] = {0xd9, 0x41, 0x08, 0xd9, 0x41, 0x04, 0xd9, 0x01, 0xd9, 0xc0, 0xd8, 0xc9};
+    uint8_t* m = rt.g.ptr(0x59c910);
+    if (!memcmp(m, norm_fn, sizeof norm_fn)) {
+      uint32_t t = rt.make_thunk("saif", "CVectorNormalise");
+      m[0] = 0xe9; uint32_t rel = t - (0x59c910 + 5); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] CVectorNormalise intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t mul33_fn[] = {0x83, 0xec, 0x0c, 0x8b, 0x4c, 0x24, 0x18, 0x8b, 0x44, 0x24, 0x14, 0xd9, 0x41, 0x04};
+    uint8_t* m = rt.g.ptr(0x59c810);
+    if (!memcmp(m, mul33_fn, sizeof mul33_fn)) {
+      uint32_t t = rt.make_thunk("saif", "Multiply3x3VecMat");
+      m[0] = 0xe9; uint32_t rel = t - (0x59c810 + 5); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] Multiply3x3VecMat intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
     static const uint8_t inv_fn[] = {0x8b, 0x44, 0x24, 0x08, 0x33, 0xc9, 0x89, 0x48, 0x30, 0x89, 0x48, 0x34, 0x89, 0x48, 0x38};

@@ -624,7 +624,6 @@ struct MetalGfx : Gfx {
   // per-frame vertex/uniform ring (triple buffered)
   static constexpr size_t kPool = 32u << 20;
   id<MTLBuffer> pool[3] = {nil, nil, nil};
-  uint8_t* pool_ptr[3] = {nullptr, nullptr, nullptr};
   int pool_cur = 0;
   size_t pool_used = 0;
   dispatch_semaphore_t pool_sem = dispatch_semaphore_create(3);
@@ -825,10 +824,7 @@ struct MetalGfx : Gfx {
       white = [dev newTextureWithDescriptor:wd];
       uint32_t px = 0xffffffff;
       [white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&px bytesPerRow:4];
-      for (int i = 0; i < 3; i++) {
-        pool[i] = [dev newBufferWithLength:kPool options:MTLResourceStorageModeShared];
-        pool_ptr[i] = (uint8_t*)pool[i].contents;
-      }
+      for (auto& b : pool) b = [dev newBufferWithLength:kPool options:MTLResourceStorageModeShared];
       fprintf(stderr, "[metal] device %s\n", dev.name.UTF8String);
     }
     resize(W, H);
@@ -884,7 +880,7 @@ struct MetalGfx : Gfx {
   id<MTLBuffer> upload(const void* src, size_t n, size_t* off) {
     size_t a = (pool_used + 255) & ~size_t(255);
     if (a + n <= kPool) {
-      memcpy(pool_ptr[pool_cur] + a, src, n);
+      memcpy((uint8_t*)pool[pool_cur].contents + a, src, n);
       pool_used = a + n; *off = a;
       return pool[pool_cur];
     }
@@ -895,7 +891,7 @@ struct MetalGfx : Gfx {
   // Reserves `n` bytes in the frame ring (256-byte aligned) and returns a CPU pointer into it.
   uint8_t* ring_alloc(size_t n, id<MTLBuffer>* buf, size_t* off) {
     size_t a = (pool_used + 255) & ~size_t(255);
-    if (a + n <= kPool) { pool_used = a + n; *off = a; *buf = pool[pool_cur]; return pool_ptr[pool_cur] + a; }
+    if (a + n <= kPool) { pool_used = a + n; *off = a; *buf = pool[pool_cur]; return (uint8_t*)pool[pool_cur].contents + a; }
     *off = 0; *buf = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
     return (uint8_t*)(*buf).contents;
   }
@@ -903,17 +899,12 @@ struct MetalGfx : Gfx {
   std::vector<id<MTLBuffer>> overflow_bufs;
   uint8_t* ring_alloc_fast(size_t n, void** buf_raw, size_t* off) {
     size_t a = (pool_used + 255) & ~size_t(255);
-    if (a + n <= kPool) {
-      pool_used = a + n; *off = a;
-      *buf_raw = (__bridge void*)pool[pool_cur];
-      return pool_ptr[pool_cur] + a;
-    }
+    if (a + n <= kPool) { pool_used = a + n; *off = a; *buf_raw = (__bridge void*)pool[pool_cur]; return (uint8_t*)pool[pool_cur].contents + a; }
     *off = 0;
     id<MTLBuffer> nb = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
-    uint8_t* ptr = (uint8_t*)nb.contents;
     overflow_bufs.push_back(nb);
     *buf_raw = (__bridge void*)nb;
-    return ptr;
+    return (uint8_t*)nb.contents;
   }
 
   void* pass_raw() {

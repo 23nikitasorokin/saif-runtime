@@ -121,22 +121,6 @@ API("saif", EdgeToggle3, 0) {
     uint32_t k2 = uint32_t(b) | (uint32_t(a) << 16);
     uint32_t i = 0;
     uint32x4_t vk1 = vdupq_n_u32(k1), vk2 = vdupq_n_u32(k2);
-    for (; i + 8 <= n; i += 8) {
-      uint32x4_t v0 = vld1q_u32(p + i);
-      uint32x4_t v1 = vld1q_u32(p + i + 4);
-      uint32x4_t m0 = vorrq_u32(vceqq_u32(v0, vk1), vceqq_u32(v0, vk2));
-      uint32x4_t m1 = vorrq_u32(vceqq_u32(v1, vk1), vceqq_u32(v1, vk2));
-      if (vmaxvq_u32(vorrq_u32(m0, m1))) {
-        for (uint32_t j = 0; j < 8; j++) {
-          uint32_t idx = i + j;
-          if (p[idx] == k1 || p[idx] == k2) {
-            if (n > 1) p[idx] = p[n - 1];
-            n--;
-            return;
-          }
-        }
-      }
-    }
     for (; i + 4 <= n; i += 4) {
       uint32x4_t v = vld1q_u32(p + i);
       uint32x4_t m = vorrq_u32(vceqq_u32(v, vk1), vceqq_u32(v, vk2));

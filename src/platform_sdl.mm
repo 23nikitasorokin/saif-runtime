@@ -177,7 +177,7 @@ static void fps_ui_create() {
   NSWindow* w = (NSWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
   if (!w) return;
   NSView* cv = w.contentView;
-  CGFloat W = 264, H = 24;
+  CGFloat W = 312, H = 24;
   // Bottom-right corner of the game window.
   g_fps_label = [[NSTextField alloc] initWithFrame:NSMakeRect(cv.bounds.size.width - W - 12, 12, W, H)];
   g_fps_label.editable = NO; g_fps_label.bordered = NO; g_fps_label.selectable = NO;

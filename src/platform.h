@@ -14,6 +14,7 @@ void splash_show();                       // splash.cpp
 void platform_draw_splash_label(uint8_t* rgba, int w, int h, const char* text);
 void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms);
 bool samp_enabled();                       // samp.cpp
+bool samp_world_ready();                   // samp.cpp: true once SA-MP reaches game state 9 and connects/shows dialog
 bool samp_can_open_chat();                 // samp.cpp: true in SA-MP gameplay when chat/dialog/scoreboard/menu are closed
 void platform_window_fill_size(uint32_t* w, uint32_t* h);  // resolution whose window exactly fills the display's usable area (no letterbox bars)
 void platform_desktop_size(uint32_t* w, uint32_t* h);  // primary display size in points (the "desktop resolution" the game sees)

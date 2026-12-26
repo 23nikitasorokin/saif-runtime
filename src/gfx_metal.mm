@@ -1606,12 +1606,46 @@ struct MetalGfx : Gfx {
     }
   }
 
+  // Keep splash_show's final frame (black) from wiping out our splash texture while SA-MP shows a white pre-connect buffer.
+  id<MTLTexture> splash_cover_tex = nil;
   void present(Runtime&) override {
     @autoreleasepool {
       set_target(d3d_backbuffer_id());
       pass();  // flush any pending clear
       end_pass();
       static const bool skip_present = getenv("GTA_SKIP_PRESENT") != nullptr;   // bench: don't wait for drawables
+      if (samp_enabled() && !samp_world_ready() && splash_cover_tex) {
+        if (layer && cb && !skip_present) {
+          uint32_t dw, dh; platform_drawable_size(&dw, &dh);
+          if (layer.drawableSize.width != dw || layer.drawableSize.height != dh) layer.drawableSize = CGSizeMake(dw, dh);
+          id<CAMetalDrawable> dr = [layer nextDrawable];
+          if (dr) {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = dr.texture;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+            float iw = float(splash_cover_tex.width), ih = float(splash_cover_tex.height);
+            float s = std::min(float(dw) / iw, float(dh) / ih);
+            float rw = iw * s / dw, rh = ih * s / dh;
+            float rect[4] = {(1 - rw) / 2, (1 - rh) / 2, rw, rh};
+            [e setRenderPipelineState:blit_pso];
+            [e setVertexBytes:rect length:sizeof rect atIndex:0];
+            static const float full_uv[4] = {0, 0, 1, 1};
+            [e setVertexBytes:full_uv length:sizeof full_uv atIndex:1];
+            [e setFragmentTexture:splash_cover_tex atIndex:0];
+            [e setFragmentSamplerState:blit_smp atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [e endEncoding];
+            [cb presentDrawable:dr];
+          }
+        }
+        [cb commit];
+        cb = nil;
+        if (samp_enabled()) { pend_clear_c = true; pend_color = MTLClearColorMake(0, 0, 0, 1); }
+        return;
+      }
       if (samp_enabled() && color) {
         if (!front) { MTLTextureDescriptor* fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:color.width height:color.height mipmapped:NO]; fd.usage = MTLTextureUsageShaderRead; fd.storageMode = MTLStorageModePrivate; front = [dev newTextureWithDescriptor:fd]; }
         ensure_cb();
@@ -1723,6 +1757,21 @@ struct MetalGfx : Gfx {
       if (!movie_tex || movie_tex.width != iw || movie_tex.height != ih) {
         MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:iw height:ih mipmapped:NO];
         movie_tex = [dev newTextureWithDescriptor:d];
+      }
+      if (samp_enabled() && !samp_world_ready() && iw >= 640 && ih >= 360) {
+        // Keep updating splash_cover_tex with the brightest splash frame (ignore the final all-black clear frame).
+        static uint32_t best_luma = 0;
+        uint32_t luma = 0;
+        size_t step = std::max<size_t>(1, (size_t(iw) * ih) / 256);
+        for (size_t i = 0; i < size_t(iw) * ih; i += step) luma += uint32_t(rgba[i * 4]) + rgba[i * 4 + 1] + rgba[i * 4 + 2];
+        if (luma > best_luma) {
+          best_luma = luma;
+          if (!splash_cover_tex || splash_cover_tex.width != iw || splash_cover_tex.height != ih) {
+            MTLTextureDescriptor* sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:iw height:ih mipmapped:NO];
+            splash_cover_tex = [dev newTextureWithDescriptor:sd];
+          }
+          [splash_cover_tex replaceRegion:MTLRegionMake2D(0, 0, iw, ih) mipmapLevel:0 withBytes:rgba bytesPerRow:iw * 4];
+        }
       }
       [movie_tex replaceRegion:MTLRegionMake2D(0, 0, iw, ih) mipmapLevel:0 withBytes:rgba bytesPerRow:iw * 4];
       uint32_t dw, dh; platform_drawable_size(&dw, &dh);

@@ -3,6 +3,9 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void*);
+
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -511,7 +514,7 @@ struct MetalGfx : Gfx {
     uint32_t stencil_ref = 0, cull = 0, fill = 0, bias[2] = {};
     MTLViewport vp{}; MTLScissorRect sc{};
     HVU vu; HFU fu;
-    uint64_t vu_gen = 0, fu_gen = 0; bool vu_xform = false; uint8_t fu_has_mask = 0;
+    uint64_t vu_gen = 0, fu_gen = 0, rs_gen = 0; bool vu_xform = false, rs_xform = false; uint8_t fu_has_mask = 0;
     id<MTLBuffer> vbuf = nil;
     id<MTLTexture> tex[4] = {nil, nil, nil, nil};
     id<MTLSamplerState> smp[4] = {nil, nil, nil, nil}; uint32_t smp_key[4] = {};
@@ -1265,7 +1268,8 @@ struct MetalGfx : Gfx {
     } else { lo = dc.base_vertex; hi = std::min<int64_t>(lo + icount - 1, vmax); }
     if (lo < 0 || lo > hi) { skipped_other++; why[5]++; return; }
 
-    @autoreleasepool {
+    if (!frame_pool) frame_pool = objc_autoreleasePoolPush();
+    {
       ensure_cb();
       // vertex buffers: cached copies of static buffers, ring copies of dynamic ones and user-pointer data
       id<MTLBuffer> vbs[16] = {}; size_t voffs[16] = {};
@@ -1364,6 +1368,7 @@ struct MetalGfx : Gfx {
   void apply_state(id<MTLRenderCommandEncoder> e, const D3DState& st, bool transformed) {
     EncCache& C = ec;
     if (!C.valid) { C = EncCache(); C.valid = true; [e setFrontFacingWinding:MTLWindingClockwise]; }
+    else if (C.have_misc && C.rs_gen == st.rs_gen && C.rs_xform == transformed) return;
     std::array<uint32_t, 16> dkey = dsskey(st);
     if (dkey != C.dss_key || !C.dss) { C.dss = get_dss(st); C.dss_key = dkey; [e setDepthStencilState:C.dss]; }
     if (st.rs[57] != C.stencil_ref || !C.have_misc) { C.stencil_ref = st.rs[57]; [e setStencilReferenceValue:C.stencil_ref]; }
@@ -1384,6 +1389,8 @@ struct MetalGfx : Gfx {
     uint32_t bias_bits[2] = {st.rs[195], st.rs[175]};
     if (!C.have_misc || memcmp(bias_bits, C.bias, 8)) { memcpy(C.bias, bias_bits, 8); [e setDepthBias:bits_f(st.rs[195]) * 8388608.f slopeScale:bits_f(st.rs[175]) clamp:0]; }
     C.have_misc = true;
+    C.rs_gen = st.rs_gen;
+    C.rs_xform = transformed;
   }
 
   bool dbg_draws = getenv("GTA_DRAW_SUMMARY") != nullptr; std::map<uint32_t, uint64_t> dbg_cnt;   // debug
@@ -1623,7 +1630,8 @@ struct MetalGfx : Gfx {
         draw_count = n * 3; idx32 = wide;
       }
     }
-    @autoreleasepool {
+    if (!frame_pool) frame_pool = objc_autoreleasePoolPush();
+    {
       ensure_cb();
       // Borrowed pointers avoid 4x ARC retain/release churn per draw call (~400k-600k draws/5s); textures stay alive in `textures` / `EncCache`.
       __unsafe_unretained id<MTLTexture> tex[4];
@@ -1670,7 +1678,9 @@ struct MetalGfx : Gfx {
 
   // Keep splash_show's final frame (black) from wiping out our splash texture while SA-MP shows a white pre-connect buffer.
   id<MTLTexture> splash_cover_tex = nil;
+  void* frame_pool = nullptr;
   void present(Runtime&) override {
+    struct PopPool { void*& p; ~PopPool() { if (p) { objc_autoreleasePoolPop(p); p = nullptr; } } } _pop_frame{frame_pool};
     @autoreleasepool {
       set_target(d3d_backbuffer_id());
       pass();  // flush any pending clear

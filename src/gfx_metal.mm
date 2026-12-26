@@ -1014,12 +1014,21 @@ struct MetalGfx : Gfx {
   }
   id<MTLSamplerState> get_sampler(const D3DState& st, int stage) {
     auto mode = [](uint32_t a) { return a == 2 ? MTLSamplerAddressModeMirrorRepeat : a == 3 || a == 5 ? MTLSamplerAddressModeClampToEdge : a == 4 ? MTLSamplerAddressModeClampToBorderColor : MTLSamplerAddressModeRepeat; };
-    uint32_t au = st.ss[stage][1], av = st.ss[stage][2], mag = st.ss[stage][5], mn = st.ss[stage][6], mp = st.ss[stage][7], an = st.ss[stage][10];
-    uint32_t key = au | av << 3 | mag << 6 | mn << 9 | mp << 12 | std::min(an, 16u) << 15;
+    uint32_t au = st.ss[stage][1], av = st.ss[stage][2], bc = st.ss[stage][4], mag = st.ss[stage][5], mn = st.ss[stage][6], mp = st.ss[stage][7], an = st.ss[stage][10];
+    uint32_t bc_mode = 0;   // 0=transparent black, 1=opaque black, 2=opaque white
+    if (au == 4 || av == 4) {
+      uint32_t a = (bc >> 24) & 0xff, r = (bc >> 16) & 0xff, g = (bc >> 8) & 0xff, b = bc & 0xff;
+      if (a >= 0x80 && (r + g + b) >= 384) bc_mode = 2;
+      else if (a >= 0x80) bc_mode = 1;
+    }
+    uint32_t key = au | av << 3 | mag << 6 | mn << 9 | mp << 12 | std::min(an, 16u) << 15 | bc_mode << 20;
     auto it = samplers.find(key);
     if (it != samplers.end()) return it->second;
     MTLSamplerDescriptor* d = [MTLSamplerDescriptor new];
     d.sAddressMode = mode(au); d.tAddressMode = mode(av);
+    if (au == 4 || av == 4) {
+      d.borderColor = bc_mode == 2 ? MTLSamplerBorderColorOpaqueWhite : bc_mode == 1 ? MTLSamplerBorderColorOpaqueBlack : MTLSamplerBorderColorTransparentBlack;
+    }
     d.magFilter = mag == 1 ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
     d.minFilter = mn == 1 ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
     d.mipFilter = mp == 0 || mp == 1 ? MTLSamplerMipFilterNotMipmapped : mp == 2 ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;

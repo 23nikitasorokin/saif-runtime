@@ -553,13 +553,13 @@ void samp_tick(Runtime& rt) {
           cfg_farclip = fc;
         }
       }
-      if (!dd_logged) {
+      if (!dd_logged && connected_at && rt.now_ms() - connected_at > 4000) {
         dd_logged = true;
-        fprintf(stderr, "[draw] orig: stream=%.1fMB lodDist=%.2f farClip=%.1f fogStart=%.1f | target: stream=%.1fMB lodDist=%.2f farClip=%.1f\n",
+        fprintf(stderr, "[draw] orig: stream=%.1fMB lodDist=%.2f cset[0x4c..0x60]=%.1f %.1f %.1f %.1f %.1f %.1f | target: stream=%.1fMB lodDist=%.2f farClip=%.1f\n",
                 rt.g.at<uint32_t>(0x8a5a80) / (1024.f * 1024.f),
                 rt.g.at<float>(0x8cd800),
-                rt.g.at<float>(0xb7c4f4),
-                rt.g.at<float>(0xb7c4f8),
+                rt.g.at<float>(0xb7c4ec), rt.g.at<float>(0xb7c4f0), rt.g.at<float>(0xb7c4f4),
+                rt.g.at<float>(0xb7c4f8), rt.g.at<float>(0xb7c4fc), rt.g.at<float>(0xb7c500),
                 cfg_stream_bytes / (1024.f * 1024.f),
                 cfg_draw_dist,
                 cfg_farclip);
@@ -572,8 +572,8 @@ void samp_tick(Runtime& rt) {
           rt.g.at<float>(0x8cd800) = cfg_draw_dist;   // CRenderer::ms_lodDistScale
         }
         if (cfg_farclip > 0.f) {
-          float& farc = rt.g.at<float>(0xb7c4f4);     // CTimeCycle::m_CurrentColours.m_fFarClip
-          float& fogs = rt.g.at<float>(0xb7c4f8);     // CTimeCycle::m_CurrentColours.m_fFogStart
+          float& farc = rt.g.at<float>(0xb7c4f0);     // CTimeCycle::m_CurrentColours.m_fFarClip (+0x50)
+          float& fogs = rt.g.at<float>(0xb7c4f4);     // CTimeCycle::m_CurrentColours.m_fFogStart (+0x54)
           if (farc > 100.f && farc < cfg_farclip) {
             farc = cfg_farclip;
           }

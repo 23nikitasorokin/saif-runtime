@@ -1,5 +1,6 @@
 // Metal backend for the D3D9 layer. The game renders into an offscreen BGRA8 backbuffer; Present scales it to the CAMetalLayer.
 // Slice 1: Clear, textures, pre-transformed (XYZRHW / POSITIONT) draws with blend/alpha-test/depth state. T&L and shaders are next.
+#import <objc/runtime.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -621,9 +622,38 @@ struct MetalGfx : Gfx {
     id<MTLSamplerState> smp[4] = {nil, nil, nil, nil}; uint32_t smp_key[4] = {};
   } ec;
 
+  // Cached IMPs for MTLRenderCommandEncoder hot-path methods (bypasses objc_msgSend lookup on ~1.5M+ calls/5s).
+  struct EncImps {
+    Class cls = Nil;
+    void (*setPSO)(id, SEL, id) = nullptr;
+    void (*setVBytes)(id, SEL, const void*, NSUInteger, NSUInteger) = nullptr;
+    void (*setVBufOff)(id, SEL, NSUInteger, NSUInteger) = nullptr;
+    void (*setVBuf)(id, SEL, id, NSUInteger, NSUInteger) = nullptr;
+    void (*setFBytes)(id, SEL, const void*, NSUInteger, NSUInteger) = nullptr;
+    void (*setFTex)(id, SEL, id, NSUInteger) = nullptr;
+    void (*setFSmp)(id, SEL, id, NSUInteger) = nullptr;
+    void (*drawIdx)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger, NSInteger, NSUInteger) = nullptr;
+    void (*drawPrim)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger) = nullptr;
+    void ensure(id e) {
+      Class c = object_getClass(e);
+      if (c == cls) return;
+      cls = c;
+      setPSO     = reinterpret_cast<decltype(setPSO)>(class_getMethodImplementation(c, @selector(setRenderPipelineState:)));
+      setVBytes  = reinterpret_cast<decltype(setVBytes)>(class_getMethodImplementation(c, @selector(setVertexBytes:length:atIndex:)));
+      setVBufOff = reinterpret_cast<decltype(setVBufOff)>(class_getMethodImplementation(c, @selector(setVertexBufferOffset:atIndex:)));
+      setVBuf    = reinterpret_cast<decltype(setVBuf)>(class_getMethodImplementation(c, @selector(setVertexBuffer:offset:atIndex:)));
+      setFBytes  = reinterpret_cast<decltype(setFBytes)>(class_getMethodImplementation(c, @selector(setFragmentBytes:length:atIndex:)));
+      setFTex    = reinterpret_cast<decltype(setFTex)>(class_getMethodImplementation(c, @selector(setFragmentTexture:atIndex:)));
+      setFSmp    = reinterpret_cast<decltype(setFSmp)>(class_getMethodImplementation(c, @selector(setFragmentSamplerState:atIndex:)));
+      drawIdx    = reinterpret_cast<decltype(drawIdx)>(class_getMethodImplementation(c, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:)));
+      drawPrim   = reinterpret_cast<decltype(drawPrim)>(class_getMethodImplementation(c, @selector(drawPrimitives:vertexStart:vertexCount:)));
+    }
+  } eimp;
+
   // per-frame vertex/uniform ring (triple buffered)
   static constexpr size_t kPool = 32u << 20;
   id<MTLBuffer> pool[3] = {nil, nil, nil};
+  uint8_t* pool_ptr[3] = {nullptr, nullptr, nullptr};
   int pool_cur = 0;
   size_t pool_used = 0;
   dispatch_semaphore_t pool_sem = dispatch_semaphore_create(3);
@@ -824,7 +854,10 @@ struct MetalGfx : Gfx {
       white = [dev newTextureWithDescriptor:wd];
       uint32_t px = 0xffffffff;
       [white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&px bytesPerRow:4];
-      for (auto& b : pool) b = [dev newBufferWithLength:kPool options:MTLResourceStorageModeShared];
+      for (int i = 0; i < 3; i++) {
+        pool[i] = [dev newBufferWithLength:kPool options:MTLResourceStorageModeShared];
+        pool_ptr[i] = (uint8_t*)pool[i].contents;
+      }
       fprintf(stderr, "[metal] device %s\n", dev.name.UTF8String);
     }
     resize(W, H);
@@ -880,7 +913,7 @@ struct MetalGfx : Gfx {
   id<MTLBuffer> upload(const void* src, size_t n, size_t* off) {
     size_t a = (pool_used + 255) & ~size_t(255);
     if (a + n <= kPool) {
-      memcpy((uint8_t*)pool[pool_cur].contents + a, src, n);
+      memcpy(pool_ptr[pool_cur] + a, src, n);
       pool_used = a + n; *off = a;
       return pool[pool_cur];
     }
@@ -891,7 +924,7 @@ struct MetalGfx : Gfx {
   // Reserves `n` bytes in the frame ring (256-byte aligned) and returns a CPU pointer into it.
   uint8_t* ring_alloc(size_t n, id<MTLBuffer>* buf, size_t* off) {
     size_t a = (pool_used + 255) & ~size_t(255);
-    if (a + n <= kPool) { pool_used = a + n; *off = a; *buf = pool[pool_cur]; return (uint8_t*)pool[pool_cur].contents + a; }
+    if (a + n <= kPool) { pool_used = a + n; *off = a; *buf = pool[pool_cur]; return pool_ptr[pool_cur] + a; }
     *off = 0; *buf = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
     return (uint8_t*)(*buf).contents;
   }
@@ -899,12 +932,17 @@ struct MetalGfx : Gfx {
   std::vector<id<MTLBuffer>> overflow_bufs;
   uint8_t* ring_alloc_fast(size_t n, void** buf_raw, size_t* off) {
     size_t a = (pool_used + 255) & ~size_t(255);
-    if (a + n <= kPool) { pool_used = a + n; *off = a; *buf_raw = (__bridge void*)pool[pool_cur]; return (uint8_t*)pool[pool_cur].contents + a; }
+    if (a + n <= kPool) {
+      pool_used = a + n; *off = a;
+      *buf_raw = (__bridge void*)pool[pool_cur];
+      return pool_ptr[pool_cur] + a;
+    }
     *off = 0;
     id<MTLBuffer> nb = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    uint8_t* ptr = (uint8_t*)nb.contents;
     overflow_bufs.push_back(nb);
     *buf_raw = (__bridge void*)nb;
-    return (uint8_t*)nb.contents;
+    return ptr;
   }
 
   void* pass_raw() {
@@ -1791,11 +1829,20 @@ struct MetalGfx : Gfx {
     {
       ensure_cb();
       // Borrowed pointers avoid 4x ARC retain/release churn per draw call (~400k-600k draws/5s); textures stay alive in `textures` / `EncCache`.
-      __unsafe_unretained id<MTLTexture> tex[4];
-      for (int s = 0; s < 4; s++) tex[s] = (st.textures[s] && st.tss[s][1] != 1) ? (__bridge id<MTLTexture>)get_texture_raw(rt, st.textures[s]) : nil;
-      bool has[4] = {tex[0] != nil, tex[1] != nil, tex[2] != nil, tex[3] != nil};
+      __unsafe_unretained id<MTLTexture> tex[4] = {nil, nil, nil, nil};
+      bool has[4] = {false, false, false, false};
+      int nstages = 0;
+      for (int s = 0; s < 4; s++) {
+        if (st.tss[s][1] == 1) { if (!st.ps) break; continue; }
+        nstages = s + 1;
+        if (st.textures[s]) {
+          tex[s] = (__bridge id<MTLTexture>)get_texture_raw(rt, st.textures[s]);
+          has[s] = (tex[s] != nil);
+        }
+      }
       uint8_t has_mask = uint8_t((has[0] ? 1 : 0) | (has[1] ? 2 : 0) | (has[2] ? 4 : 0) | (has[3] ? 8 : 0));
       __unsafe_unretained id<MTLRenderCommandEncoder> e = (__bridge id<MTLRenderCommandEncoder>)pass_raw();
+      eimp.ensure(e);
       EncCache& C = ec;
       apply_state(e, st, l.transformed);
       if (st.ps) {
@@ -1803,13 +1850,13 @@ struct MetalGfx : Gfx {
         uint64_t pkey = spso_key(st, 0, st.ps, 0, nullptr);
         id<MTLRenderPipelineState> want_pso = get_spso(st, pkey, nullptr, pp, nullptr, nullptr);
         pkey |= 1ull << 63;
-        if (pkey != C.pso_key || !C.pso) { C.pso = want_pso; C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
+        if (pkey != C.pso_key || !C.pso) { C.pso = want_pso; C.pso_key = pkey; eimp.setPSO(e, @selector(setRenderPipelineState:), C.pso); }
         C.pso_fu_gen = 0;
       } else {
         if (!C.pso || C.pso_fu_gen != st.fu_gen || C.pso_rs_gen != st.rs_gen || C.pso_has_mask != has_mask || (C.pso_key >> 63)) {
           uint64_t pkey = fixed_function_psokey(st, has);
           C.pso_fu_gen = st.fu_gen; C.pso_rs_gen = st.rs_gen; C.pso_has_mask = has_mask;
-          if (pkey != C.pso_key || !C.pso) { C.pso = get_pso(st, has); C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
+          if (pkey != C.pso_key || !C.pso) { C.pso = get_pso(st, has); C.pso_key = pkey; eimp.setPSO(e, @selector(setRenderPipelineState:), C.pso); }
         }
         g_ffs_cnt[(C.pso_key >> 59) & 7]++;
         if (st.rs[27]) g_blend_cnt++;
@@ -1818,32 +1865,33 @@ struct MetalGfx : Gfx {
         if (!C.have_vu || !l.transformed || !C.vu_xform || C.vu.vp[0] != w || C.vu.vp[1] != h) {
           fill_vu(st, l, C.vu);
           C.have_vu = true;
-          [e setVertexBytes:&C.vu length:sizeof C.vu atIndex:1];
+          eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.vu, sizeof C.vu, 1);
         }
         C.vu_gen = st.vu_gen; C.vu_xform = l.transformed;
       }
-      if (vbuf == C.vbuf) [e setVertexBufferOffset:voff atIndex:0];
-      else { C.vbuf = vbuf; [e setVertexBuffer:vbuf offset:voff atIndex:0]; }
+      if (vbuf == C.vbuf) eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), voff, 0);
+      else { C.vbuf = vbuf; eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), vbuf, voff, 0); }
       if (st.ps) { bind_ps(rt, e, st, get_prog(st.ps), false); C.have_fu = false; }
       else {
         if (!C.have_fu || C.fu_gen != st.fu_gen || C.fu_has_mask != has_mask) {
           HFU fu; fill_fu(st, has, fu);
           C.fu_gen = st.fu_gen; C.fu_has_mask = has_mask;
-          if (!C.have_fu || memcmp(&fu, &C.fu, sizeof fu)) { C.fu = fu; C.have_fu = true; [e setFragmentBytes:&fu length:sizeof fu atIndex:1]; }
+          if (!C.have_fu || memcmp(&fu, &C.fu, sizeof fu)) { C.fu = fu; C.have_fu = true; eimp.setFBytes(e, @selector(setFragmentBytes:length:atIndex:), &fu, sizeof fu, 1); }
         }
         bool check_smp = (C.smp_ss_gen != st.ss_gen) || !C.smp[0];
-        for (int s = 0; s < 4; s++) {
+        int lim = check_smp ? 4 : nstages;
+        for (int s = 0; s < lim; s++) {
           __unsafe_unretained id<MTLTexture> t = tex[s] ? tex[s] : white;
-          if (t != C.tex[s]) { C.tex[s] = t; [e setFragmentTexture:t atIndex:s]; }
+          if (t != C.tex[s]) { C.tex[s] = t; eimp.setFTex(e, @selector(setFragmentTexture:atIndex:), t, s); }
           if (check_smp) {
             uint32_t skey = samplerkey(st, s);
-            if (skey != C.smp_key[s] || !C.smp[s]) { C.smp[s] = get_sampler(st, s); C.smp_key[s] = skey; [e setFragmentSamplerState:C.smp[s] atIndex:s]; }
+            if (skey != C.smp_key[s] || !C.smp[s]) { C.smp[s] = get_sampler(st, s); C.smp_key[s] = skey; eimp.setFSmp(e, @selector(setFragmentSamplerState:atIndex:), C.smp[s], s); }
           }
         }
         if (check_smp) C.smp_ss_gen = st.ss_gen;
       }
-      if (indexed_draw) [e drawIndexedPrimitives:mp indexCount:draw_count indexType:idx32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16 indexBuffer:ibuf indexBufferOffset:ioff instanceCount:1 baseVertex:base_vtx baseInstance:0];
-      else [e drawPrimitives:mp vertexStart:dc.indexed ? 0 : (stat ? dc.base_vertex : 0) vertexCount:draw_count];
+      if (indexed_draw) eimp.drawIdx(e, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:), mp, draw_count, idx32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, ibuf, ioff, 1, base_vtx, 0);
+      else eimp.drawPrim(e, @selector(drawPrimitives:vertexStart:vertexCount:), mp, dc.indexed ? 0 : (stat ? dc.base_vertex : 0), draw_count);
       drawn++;
     }
   }

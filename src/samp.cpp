@@ -195,6 +195,36 @@ void samp_tick(Runtime& rt) {
         fprintf(stderr, "[samp] restored CDummyObject->CObject collision (0x53c054 -> 0x616190, ped loop skipped)\n");
       }
     }
+    // Remove SA-MP 0.3.7-R5's hardcoded ~100 FPS cap (`if (dt < 11) Sleep(10 - dt)`) when the in-game Frame Limiter is OFF,
+    // and clear the 2 ms floor SA-MP writes to 0x53e94c. When Frame Limiter is ON in Display Settings, /fpslimit still works.
+    if (!getenv("GTA_LOCK_FPS")) {
+      static bool fps_unlock_done = false;
+      static bool min_ft_done = false;
+      if (!fps_unlock_done) {
+        uint8_t* site = rt.g.ptr(0x300a1d86);
+        static const uint8_t kCapOrig[19] = {
+            0x83, 0xfe, 0x0b, 0x7d, 0x0e,
+            0xba, 0x0a, 0x00, 0x00, 0x00,
+            0x2b, 0xd6, 0x52,
+            0xff, 0x15, 0x54, 0x52, 0x0e, 0x10};
+        // Byte-check with relocation tolerance on the Sleep IAT slot (bytes 15..18 may be relocated from 0x100e5254).
+        if (!memcmp(site, kCapOrig, 15)) {
+          site[3] = 0xeb;   // jge +0x0e -> jmp +0x0e (skip Sleep(10 - dt), keep last_time update intact)
+          rt.jit->invalidate();
+          fps_unlock_done = true;
+          fprintf(stderr, "[samp] unlocked SA-MP R5 100 FPS cap (0x300a1d89: 7d -> eb)\n");
+        }
+      }
+      if (!min_ft_done) {
+        uint8_t* m = rt.g.ptr(0x53e94a);
+        if (m[0] == 0x83 && m[1] == 0xf8 && (m[2] == 0x02 || m[2] == 0x0e) && m[3] == 0x72) {
+          m[2] = 0;
+          rt.jit->invalidate();
+          min_ft_done = true;
+          fprintf(stderr, "[samp] cleared gta_sa min frame time (0x53e94c -> 0)\n");
+        }
+      }
+    }
     // Disable leftover Rockstar debug QPC timers (CDebugTimer::Start @ 0x53d050, Stop @ 0x53d070 -> ret 4).
     {
       uint8_t* t0 = rt.g.ptr(0x53d050);

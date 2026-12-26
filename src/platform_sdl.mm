@@ -267,9 +267,8 @@ void platform_set_window_size(uint32_t w, uint32_t h, bool) {
     }
     fps_ui_create();
   }
-  // The game always opens as a window that fills the usable area of the display (any resolution, the desktop's own included);
-  // Alt+Enter toggles borderless fullscreen by hand until the next resolution change.
-  bool want_fs = false;
+  // Open SA-MP directly in borderless fullscreen game mode (override with SAIF_WINDOWED=1); Alt+Enter toggles anytime.
+  bool want_fs = samp_enabled() && !getenv("SAIF_WINDOWED");
   if (want_fs != g_fullscreen) { g_fullscreen = want_fs; SDL_SetWindowFullscreen(g_window, want_fs); }
   if (!want_fs && !g_user_sized) {   // the window is the largest rectangle of the game's aspect ratio inside the usable area (below the menu bar and Dock, minus the title bar): no bars inside it
     float mx = 0, my = 0; SDL_GetGlobalMouseState(&mx, &my); SDL_Point mp = {int(mx), int(my)};

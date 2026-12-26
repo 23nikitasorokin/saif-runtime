@@ -204,6 +204,34 @@ void samp_tick(Runtime& rt) {
         fprintf(stderr, "[samp] SP ped speech disabled (CPed::Say @ 0x5effe0)\n");
       }
     }
+    // Guard CAEPedAudioEntity (0x4e7529) against NULL ped->m_pIntelligence ([esi+0x47c]):
+    // remote/dummy peds in SA-MP can reach 0x4e7529 with m_pIntelligence == 0, which crashed at 0x6819d2 (NULL + 0x4).
+    {
+      static bool intel_guard_done = false;
+      uint8_t* site = rt.g.ptr(0x4e7529);
+      static const uint8_t kOrig[6] = {0x8b, 0x8e, 0x7c, 0x04, 0x00, 0x00};   // mov ecx, [esi+0x47c]
+      if (!intel_guard_done && !memcmp(site, kOrig, 6)) {
+        uint32_t stub = rt.g.virtual_alloc(0, 0x1000);
+        uint8_t* p = rt.g.ptr(stub);
+        size_t n = 0;
+        auto emit = [&](std::initializer_list<uint8_t> b) { for (uint8_t v : b) p[n++] = v; };
+        auto rel32 = [&](uint32_t target) {
+          int32_t d = int32_t(target - (stub + uint32_t(n) + 4));
+          memcpy(p + n, &d, 4); n += 4;
+        };
+        emit({0x8b, 0x8e, 0x7c, 0x04, 0x00, 0x00});   // mov ecx, [esi+0x47c]
+        emit({0x85, 0xc9});                           // test ecx, ecx
+        emit({0x0f, 0x84}); rel32(0x4e756d);          // jz 0x4e756d (skip 0x601070 & 0x601110)
+        emit({0xe9}); rel32(0x4e752f);                // jmp 0x4e752f (resume normal call)
+        site[0] = 0xe9;
+        int32_t rel = int32_t(stub - (0x4e7529 + 5));
+        memcpy(site + 1, &rel, 4);
+        site[5] = 0x90;
+        rt.jit->invalidate();
+        intel_guard_done = true;
+        fprintf(stderr, "[samp] guarded NULL m_pIntelligence at 0x4e7529 (stub 0x%x)\n", stub);
+      }
+    }
   }
   // The frontend-less start leaves CTimer::m_UserPause set, freezing the world; only the ESC menu (0xba67a4) may pause the game.
   (void)exp_unpause;

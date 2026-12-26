@@ -103,6 +103,46 @@ API("saif", CMatrixMulVec, -3) {
   return out_p;
 });
 
+// Native CSimpleTransform::operator*(const CVector&) (gta_sa.exe 0x54ece0, cdecl out, place, v).
+API("saif", SimpleTransformMulVec, -3) {
+  uint32_t out_p = rt.arg(0), pl_p = rt.arg(1), vp = rt.arg(2);
+  if (out_p < 0x10000 || pl_p < 0x10000 || vp < 0x10000) return out_p;
+  const float* pl = reinterpret_cast<const float*>(rt.g.ptr(pl_p));
+  const float* v = reinterpret_cast<const float*>(rt.g.ptr(vp));
+  float* out = reinterpret_cast<float*>(rt.g.ptr(out_p));
+  float vx = v[0], vy = v[1], vz = v[2];
+  float c = cosf(pl[3]), s = sinf(pl[3]);
+  out[0] = (c * vx - s * vy) + pl[0];
+  out[1] = (c * vy + s * vx) + pl[1];
+  out[2] = vz + pl[2];
+  return out_p;
+});
+
+// Native CEntity::TransformFromObjectSpace (gta_sa.exe 0x5334f0, thiscall, out, offset, ret 8).
+// Inlines CMatrix*CVector and CSimpleTransform*CVector, eliminating nested JIT->C++ bounces in GetIsTouching/GetBoundCentre.
+API("saif", EntityTransformFromObjSpace, 2) {
+  uint32_t ent = rt.cpu().reg(UC_X86_REG_ECX);
+  uint32_t out_p = rt.arg(0), off_p = rt.arg(1);
+  if (ent < 0x10000 || out_p < 0x10000 || off_p < 0x10000) return out_p;
+  const float* v = reinterpret_cast<const float*>(rt.g.ptr(off_p));
+  float* out = reinterpret_cast<float*>(rt.g.ptr(out_p));
+  float vx = v[0], vy = v[1], vz = v[2];
+  uint32_t mp = rt.g.at<uint32_t>(ent + 0x14);
+  if (mp > 0x10000) {
+    const float* m = reinterpret_cast<const float*>(rt.g.ptr(mp));
+    out[0] = (m[8]  * vz + m[4] * vy) + m[0] * vx + m[12];
+    out[1] = (m[9]  * vz + m[5] * vy) + m[1] * vx + m[13];
+    out[2] = (m[10] * vz + m[6] * vy) + m[2] * vx + m[14];
+  } else {
+    const float* pl = reinterpret_cast<const float*>(rt.g.ptr(ent + 4));
+    float c = cosf(pl[3]), s = sinf(pl[3]);
+    out[0] = (c * vx - s * vy) + pl[0];
+    out[1] = (c * vy + s * vx) + pl[1];
+    out[2] = vz + pl[2];
+  }
+  return out_p;
+});
+
 // Native CQuaternion Slerp angle/inv_sin helper (gta_sa.exe 0x4d00e0, cdecl q1, q2, out_theta, out_inv_sin).
 // Replaces x87 FPU dot + acos + fsin + fdiv called per bone for every ped in City Hall.
 API("saif", QuatAngleInvSin, -4) {
@@ -253,6 +293,22 @@ void apply_guest_patches(Runtime& rt) {
       uint32_t t = rt.make_thunk("saif", "RwMatrixMultiply");
       m[0] = 0xe9; uint32_t rel = t - (0x8572a0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] RwMatrixMultiply intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t st_fn[] = {0x8b, 0x44, 0x24, 0x08, 0xd9, 0x40, 0x0c, 0x8b, 0x4c, 0x24, 0x0c, 0xd9, 0xff};
+    uint8_t* m = rt.g.ptr(0x54ece0);
+    if (!memcmp(m, st_fn, sizeof st_fn)) {
+      uint32_t t = rt.make_thunk("saif", "SimpleTransformMulVec");
+      m[0] = 0xe9; uint32_t rel = t - (0x54ece0 + 5); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] SimpleTransformMulVec intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t et_fn[] = {0x8b, 0x41, 0x14, 0x83, 0xec, 0x18, 0x85, 0xc0, 0x74, 0x45, 0x8b, 0x4c, 0x24, 0x20};
+    uint8_t* m = rt.g.ptr(0x5334f0);
+    if (!memcmp(m, et_fn, sizeof et_fn)) {
+      uint32_t t = rt.make_thunk("saif", "EntityTransformFromObjSpace");
+      m[0] = 0xe9; uint32_t rel = t - (0x5334f0 + 5); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] EntityTransformFromObjSpace intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
     static const uint8_t qsin_fn[] = {0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0xd9, 0x40, 0x0c, 0xd8, 0x49, 0x0c};

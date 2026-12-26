@@ -1715,14 +1715,8 @@ struct MetalGfx : Gfx {
         if (samp_enabled()) { pend_clear_c = true; pend_color = MTLClearColorMake(0, 0, 0, 1); }
         return;
       }
-      if (samp_enabled() && color) {
-        if (!front) { MTLTextureDescriptor* fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:color.width height:color.height mipmapped:NO]; fd.usage = MTLTextureUsageShaderRead; fd.storageMode = MTLStorageModePrivate; front = [dev newTextureWithDescriptor:fd]; }
-        ensure_cb();
-        id<MTLBlitCommandEncoder> fb = [cb blitCommandEncoder];
-        [fb copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(color.width, color.height, 1) toTexture:front destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [fb endEncoding];
-        front_valid = true;
-      }
+      // Skip copying color -> front every frame (~18 MB/frame blit + barrier on M1 unified memory).
+      // copy_front_buffer() falls back to reading `color` directly when !front_valid.
       if (layer && cb && !skip_present) {
         uint32_t dw, dh; platform_drawable_size(&dw, &dh);
         if (layer.drawableSize.width != dw || layer.drawableSize.height != dh) layer.drawableSize = CGSizeMake(dw, dh);

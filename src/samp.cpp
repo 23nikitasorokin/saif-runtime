@@ -21,6 +21,24 @@ bool saif_samp_latest_client(std::string& dir, std::string& shared, std::string&
 
 namespace gta {
 
+// Conservative radar-bounds pre-check for SA-MP CGangZonePool::Draw (samp.dll +0xa1440).
+// Returns 1 if the zone should be passed to GTA:SA's DrawAreaOnRadar (0x5853d0), 0 to skip safely off-radar.
+API("saif", GangZoneVisible, -1) {
+  if (rt.g.at<uint8_t>(0xba67a4) != 0) return 1;   // big pause map open: draw all
+  uint32_t fp = rt.arg(0);
+  if (fp < 0x10000) return 0;
+  float minX = rt.g.at<float>(0x8d0920);
+  float maxY = rt.g.at<float>(0x8d0924);
+  float maxX = rt.g.at<float>(0x8d0928);
+  float minY = rt.g.at<float>(0x8d092c);
+  if (minX > maxX || minY > maxY) return 1;   // bounds not initialized yet
+  const float* fPos = reinterpret_cast<const float*>(rt.g.ptr(fp));
+  constexpr float kMargin = 200.0f;
+  if (fPos[0] > maxX + kMargin || fPos[2] < minX - kMargin) return 0;
+  if (fPos[3] > maxY + kMargin || fPos[1] < minY - kMargin) return 0;
+  return 1;
+});
+
 std::string& guest_cmdline() { static std::string s = "\"C:\\GTA\\gta_sa.exe\""; return s; }
 
 bool samp_enabled() { return getenv("GTA_SAMP") != nullptr; }
@@ -256,6 +274,49 @@ void samp_tick(Runtime& rt) {
           rt.jit->invalidate();
           objfind_hook_done = true;
           fprintf(stderr, "[samp] hooked SampObjFindByGtaPtr fast path (0x300129d0)\n");
+        }
+      }
+    }
+    // Conservative GangZone radar pre-cull at CGame::DrawGangZone (0x300a1440).
+    // Skips off-radar zones before entering GTA:SA's x87 DrawAreaOnRadar (0x5853d0).
+    if (!getenv("GTA_NO_INTRINSICS")) {
+      static bool gz_hook_done = false;
+      if (!gz_hook_done) {
+        uint8_t* site = rt.g.ptr(0x300a1440);
+        static const uint8_t kGzOrig[16] = {
+            0x8b, 0x54, 0x24, 0x04, 0x33, 0xc0, 0xa0, 0xa4,
+            0x67, 0xba, 0x00, 0x8d, 0x4c, 0x24, 0x08, 0x50};
+        if (!memcmp(site, kGzOrig, sizeof kGzOrig)) {
+          uint32_t fn = rt.make_thunk("saif", "GangZoneVisible");
+          uint32_t stub = rt.g.virtual_alloc(0, 0x1000);
+          uint8_t* p = rt.g.ptr(stub);
+          size_t n = 0;
+          auto emit = [&](std::initializer_list<uint8_t> b) { for (uint8_t v : b) p[n++] = v; };
+          auto imm32 = [&](uint32_t v) { memcpy(p + n, &v, 4); n += 4; };
+          auto rel32 = [&](uint32_t tgt) { int32_t d = int32_t(tgt - (stub + uint32_t(n) + 4)); memcpy(p + n, &d, 4); n += 4; };
+          // call GangZoneVisible(fPos); if (!eax) ret 8;
+          emit({0xff, 0x74, 0x24, 0x04});           // push [esp+4] (fPos)
+          emit({0xe8}); rel32(fn);                  // call GangZoneVisible
+          emit({0x83, 0xc4, 0x04});                 // add esp, 4
+          emit({0x85, 0xc0});                       // test eax, eax
+          emit({0x75, 0x03});                       // jne .draw
+          emit({0xc2, 0x08, 0x00});                 // ret 8
+          // .draw: replay original 0x300a1440..0x300a145c
+          emit({0x8b, 0x54, 0x24, 0x04});           // mov edx, [esp+4]
+          emit({0x33, 0xc0});                       // xor eax, eax
+          emit({0xa0}); imm32(0x00ba67a4);          // mov al, [0xba67a4]
+          emit({0x8d, 0x4c, 0x24, 0x08});           // lea ecx, [esp+8]
+          emit({0x50, 0x51, 0x52});                 // push eax; push ecx; push edx
+          emit({0xb8}); imm32(0x005853d0);          // mov eax, 0x5853d0
+          emit({0xff, 0xd0});                       // call eax
+          emit({0x83, 0xc4, 0x0c});                 // add esp, 12
+          emit({0xc2, 0x08, 0x00});                 // ret 8
+          site[0] = 0xe9;
+          int32_t rel = int32_t(stub - (0x300a1440 + 5));
+          memcpy(site + 1, &rel, 4);
+          rt.jit->invalidate();
+          gz_hook_done = true;
+          fprintf(stderr, "[samp] hooked GangZoneCull pre-check (0x300a1440 -> stub 0x%x)\n", stub);
         }
       }
     }

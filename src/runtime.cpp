@@ -26,7 +26,7 @@ uint64_t host_mono_ns() {
 }
 uint64_t Runtime::now_ms() { return host_mono_ns() / 1000000; }
 static uint64_t prof_guest_ns[6], prof_last = 0;   // GTA_PROF
-static std::map<std::string, uint64_t> prof_api, prof_calls;
+static std::unordered_map<const ApiDef*, std::pair<uint64_t, uint64_t>> prof_api;
 static std::map<uint32_t, uint64_t> prof_callers;
 
 Runtime::Runtime(const std::string& gd, const std::string& sd) : game_dir(gd), save_dir(sd), vfs(gd, sd) {}
@@ -255,17 +255,17 @@ bool Runtime::on_thunk(uint32_t addr) {
     if (last_exit) { uint64_t dt = pt0 - last_exit; uint32_t a = last_ret; int b = a >= 0x30118000 && a < 0x30170000 ? 1 : a >= 0x300a4000 && a < 0x30118000 ? 2 : a >= 0x30000000 && a < 0x300a4000 ? 3 : a >= 0x30170000 && a < 0x7f000000 ? 4 : a >= 0x400000 && a < 0x900000 ? 0 : 5; prof_guest_ns[b] += dt; }
     last_ret = ret;
     uint32_t r0 = d.fn(*this);
-    uint64_t t1 = host_mono_ns(); prof_api[d.name] += t1 - pt0; prof_calls[d.name]++; last_exit = t1; if (ret >= 0x30000000 && ret < 0x7f000000) prof_callers[ret]++;
+    uint64_t t1 = host_mono_ns(); auto& pe = prof_api[dp]; pe.first += t1 - pt0; pe.second++; last_exit = t1; if (ret >= 0x30000000 && ret < 0x7f000000) prof_callers[ret]++;
     if (t1 - prof_last > 5000000000ull) {
       prof_last = t1;
       static const char* nm[] = {"exe", "skygfx", "silentpatch", "cleo", "other-dll", "other"};
       fprintf(stderr, "[prof] guest ms/5s:"); for (int i = 0; i < 6; i++) fprintf(stderr, " %s=%.0f", nm[i], prof_guest_ns[i] / 1e6); fprintf(stderr, "\n");
-      std::vector<std::pair<uint64_t, std::string>> v; uint64_t tot = 0; for (auto& kv : prof_api) { v.push_back({kv.second, kv.first}); tot += kv.second; }
+      std::vector<std::pair<uint64_t, const ApiDef*>> v; uint64_t tot = 0; for (auto& kv : prof_api) { v.push_back({kv.second.first, kv.first}); tot += kv.second.first; }
       std::sort(v.rbegin(), v.rend());
-      fprintf(stderr, "[prof] api handlers total %.0f ms:", tot / 1e6); for (size_t i = 0; i < v.size() && i < 14; i++) fprintf(stderr, " %s=%.0fms/%llu", v[i].second.c_str(), v[i].first / 1e6, (unsigned long long)prof_calls[v[i].second]); fprintf(stderr, "\n");
+      fprintf(stderr, "[prof] api handlers total %.0f ms:", tot / 1e6); for (size_t i = 0; i < v.size() && i < 14; i++) fprintf(stderr, " %s=%.0fms/%llu", v[i].second->name.c_str(), v[i].first / 1e6, (unsigned long long)prof_api[v[i].second].second); fprintf(stderr, "\n");
       { std::vector<std::pair<uint64_t, uint32_t>> cv; for (auto& kv : prof_callers) cv.push_back({kv.second, kv.first}); std::sort(cv.rbegin(), cv.rend());
         fprintf(stderr, "[prof] dll api callers:"); for (size_t i = 0; i < cv.size() && i < 10; i++) fprintf(stderr, " %x=%llu", cv[i].second, (unsigned long long)cv[i].first); fprintf(stderr, "\n"); }
-      for (auto& x : prof_guest_ns) x = 0; prof_api.clear(); prof_calls.clear(); prof_callers.clear();
+      for (auto& x : prof_guest_ns) x = 0; prof_api.clear(); prof_callers.clear();
     }
     ret = ret;
     if (!retry_) { c.set_reg(UC_X86_REG_EAX, r0); c.set_reg(UC_X86_REG_ESP, esp + 4 + (d.nargs > 0 ? d.nargs * 4 : 0)); c.set_reg(UC_X86_REG_EIP, ret); }

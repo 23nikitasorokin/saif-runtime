@@ -370,13 +370,16 @@ static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const 
       const uint32_t nst = vstr[l.nrm.stream], cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream];
       for (uint32_t i = 0; i < count; i++, pp += pst, np += nst, cp += cst, u0 += u0st) {
         HVtx& o = out[i];
-        memcpy(o.pos, pp, 12); o.pos[3] = 1.f;
-        memcpy(o.nrm, np, 12); o.nrm[3] = 0.f;
-        memcpy(o.col, cp, 4);
-        memset(o.spec, 0, 4);
-        o.pad[0] = o.pad[1] = 0;
-        memcpy(o.uv, u0, 8);
-        memset(o.uv + 2, 0, 24);
+        uint32_t p0, p1, p2, n0, n1, n2, c0, ua, ub;
+        memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4);
+        memcpy(&n0, np, 4); memcpy(&n1, np + 4, 4); memcpy(&n2, np + 8, 4);
+        memcpy(&c0, cp, 4); memcpy(&ua, u0, 4); memcpy(&ub, u0 + 4, 4);
+        uint32_t* w = reinterpret_cast<uint32_t*>(&o);
+        w[0] = p0; w[1] = p1; w[2] = p2; w[3] = 0x3f800000u;
+        w[4] = n0; w[5] = n1; w[6] = n2; w[7] = 0;
+        w[8] = c0; w[9] = 0;  w[10] = 0; w[11] = 0;
+        w[12] = ua; w[13] = ub; w[14] = 0; w[15] = 0;
+        w[16] = 0;  w[17] = 0;  w[18] = 0; w[19] = 0;
       }
       return;
     }
@@ -388,14 +391,16 @@ static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const 
       const uint32_t nst = vstr[l.nrm.stream], cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream], u1st = vstr[l.uv[1].stream];
       for (uint32_t i = 0; i < count; i++, pp += pst, np += nst, cp += cst, u0 += u0st, u1 += u1st) {
         HVtx& o = out[i];
-        memcpy(o.pos, pp, 12); o.pos[3] = 1.f;
-        memcpy(o.nrm, np, 12); o.nrm[3] = 0.f;
-        memcpy(o.col, cp, 4);
-        memset(o.spec, 0, 4);
-        o.pad[0] = o.pad[1] = 0;
-        memcpy(o.uv, u0, 8);
-        memcpy(o.uv + 2, u1, 8);
-        memset(o.uv + 4, 0, 16);
+        uint32_t p0, p1, p2, n0, n1, n2, c0, ua, ub, uc, ud;
+        memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4);
+        memcpy(&n0, np, 4); memcpy(&n1, np + 4, 4); memcpy(&n2, np + 8, 4);
+        memcpy(&c0, cp, 4); memcpy(&ua, u0, 4); memcpy(&ub, u0 + 4, 4); memcpy(&uc, u1, 4); memcpy(&ud, u1 + 4, 4);
+        uint32_t* w = reinterpret_cast<uint32_t*>(&o);
+        w[0] = p0; w[1] = p1; w[2] = p2; w[3] = 0x3f800000u;
+        w[4] = n0; w[5] = n1; w[6] = n2; w[7] = 0;
+        w[8] = c0; w[9] = 0;  w[10] = 0; w[11] = 0;
+        w[12] = ua; w[13] = ub; w[14] = uc; w[15] = ud;
+        w[16] = 0;  w[17] = 0;  w[18] = 0;  w[19] = 0;
       }
       return;
     }
@@ -405,13 +410,15 @@ static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const 
       const uint32_t cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream];
       for (uint32_t i = 0; i < count; i++, pp += pst, cp += cst, u0 += u0st) {
         HVtx& o = out[i];
-        memcpy(o.pos, pp, 12); o.pos[3] = 1.f;
-        memset(o.nrm, 0, 16);
-        memcpy(o.col, cp, 4);
-        memset(o.spec, 0, 4);
-        o.pad[0] = o.pad[1] = 0;
-        memcpy(o.uv, u0, 8);
-        memset(o.uv + 2, 0, 24);
+        uint32_t p0, p1, p2, c0, ua, ub;
+        memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4);
+        memcpy(&c0, cp, 4); memcpy(&ua, u0, 4); memcpy(&ub, u0 + 4, 4);
+        uint32_t* w = reinterpret_cast<uint32_t*>(&o);
+        w[0] = p0; w[1] = p1; w[2] = p2; w[3] = 0x3f800000u;
+        w[4] = 0;  w[5] = 0;  w[6] = 0;  w[7] = 0;
+        w[8] = c0; w[9] = 0;  w[10] = 0; w[11] = 0;
+        w[12] = ua; w[13] = ub; w[14] = 0; w[15] = 0;
+        w[16] = 0;  w[17] = 0;  w[18] = 0; w[19] = 0;
       }
       return;
     }
@@ -733,7 +740,7 @@ struct MetalGfx : Gfx {
   }
 
   struct Tex { id<MTLTexture> t = nil; uint64_t version = ~0ull; };
-  std::unordered_map<uint32_t, Tex> textures;
+  std::vector<Tex> textures;
   std::unordered_map<uint64_t, id<MTLRenderPipelineState>> psos;
   std::map<std::array<uint32_t, 16>, id<MTLDepthStencilState>> dsss;
   std::unordered_map<uint32_t, id<MTLSamplerState>> samplers;
@@ -878,6 +885,7 @@ struct MetalGfx : Gfx {
     D3DObj& o = d3d_obj(id);
     if (o.kind != D3DObj::Texture) return nil;
     if (o.is_rt) return ensure_tgt(id)->color;
+    if (id >= textures.size()) textures.resize(size_t(id) + 1);
     Tex& t = textures[id];
     if (t.t && t.version == o.version) return t.t;
     if (o.lv.empty() || !o.lv[0].data) return nil;
@@ -1956,7 +1964,7 @@ struct MetalGfx : Gfx {
     }
   }
 
-  void release_object(uint32_t id) override { textures.erase(id); vcache.erase(id); icache.erase(id); rawvb.erase(id); rawib.erase(id); sprogs.erase(id); }
+  void release_object(uint32_t id) override { if (id < textures.size()) textures[id] = Tex(); vcache.erase(id); icache.erase(id); rawvb.erase(id); rawib.erase(id); sprogs.erase(id); }
 };
 
 void gfx_metal_install() { set_gfx(std::unique_ptr<Gfx>(new MetalGfx())); }

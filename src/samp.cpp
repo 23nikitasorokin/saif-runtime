@@ -225,6 +225,23 @@ void samp_tick(Runtime& rt) {
         }
       }
     }
+    // Collapse SA-MP 0.3.7-R5's 3-call fog helper (0x300c3d41: SetRenderState(28/35/140)) into a single native handler.
+    {
+      static bool fog_hook_done = false;
+      if (!fog_hook_done) {
+        uint8_t* site = rt.g.ptr(0x300c3d41);
+        static const uint8_t kFogOrig[9] = {0xa1, 0x40, 0xeb, 0x26, 0x30, 0x85, 0xc0, 0x74, 0x33};
+        if (!memcmp(site, kFogOrig, sizeof kFogOrig)) {
+          uint32_t t = rt.make_thunk("saif", "SetSampFog");
+          site[0] = 0xe9;
+          int32_t rel = int32_t(t - (0x300c3d41 + 5));
+          memcpy(site + 1, &rel, 4);
+          rt.jit->invalidate();
+          fog_hook_done = true;
+          fprintf(stderr, "[samp] hooked SetSampFog fast path (0x300c3d41)\n");
+        }
+      }
+    }
     // Disable leftover Rockstar debug QPC timers (CDebugTimer::Start @ 0x53d050, Stop @ 0x53d070 -> ret 4).
     {
       uint8_t* t0 = rt.g.ptr(0x53d050);

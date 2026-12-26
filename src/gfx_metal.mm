@@ -354,9 +354,70 @@ static void fetch(uint8_t t, const uint8_t* p, float o[4]) {
 
 // Converts `count` vertices starting at `first` (stream-relative) into HVtx. Attribute-major so the common formats (float3/D3DCOLOR/float2) are plain copies.
 static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const uint32_t* vstr, uint32_t first, uint32_t count, HVtx* out) {
-  // Common case (float positions/normals, D3DCOLOR, float UVs): one vertex-major pass that writes every field, no clearing pass.
+  // Fast specializations for the dominant GTA:SA / RenderWare vertex layouts (zero inner branches).
   auto simple = [](const Elem& e, bool color) { return e.type == 255 || (color ? e.type == 4 : (e.type >= 1 && e.type <= 3)); };
-  if ((l.pos.type == 2 || l.pos.type == 3) && (l.nrm.type == 255 || l.nrm.type == 2 || l.nrm.type == 3) && simple(l.col, true) && simple(l.spec, true) &&
+  const bool pos_ok = (l.pos.type == 2 || l.pos.type == 3);
+  const bool nrm_ok = (l.nrm.type == 2 || l.nrm.type == 3);
+  if (pos_ok && l.spec.type == 255 && l.uv[2].type == 255 && l.uv[3].type == 255) {
+    const bool uv0_ok = l.uv[0].type >= 1 && l.uv[0].type <= 3;
+    const bool uv1_ok = l.uv[1].type >= 1 && l.uv[1].type <= 3;
+    const uint8_t* pp = vsrc[l.pos.stream] + size_t(first) * vstr[l.pos.stream] + l.pos.off;
+    const uint32_t pst = vstr[l.pos.stream];
+    if (nrm_ok && l.col.type == 4 && uv0_ok && l.uv[1].type == 255) {
+      const uint8_t* np = vsrc[l.nrm.stream] + size_t(first) * vstr[l.nrm.stream] + l.nrm.off;
+      const uint8_t* cp = vsrc[l.col.stream] + size_t(first) * vstr[l.col.stream] + l.col.off;
+      const uint8_t* u0 = vsrc[l.uv[0].stream] + size_t(first) * vstr[l.uv[0].stream] + l.uv[0].off;
+      const uint32_t nst = vstr[l.nrm.stream], cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream];
+      for (uint32_t i = 0; i < count; i++, pp += pst, np += nst, cp += cst, u0 += u0st) {
+        HVtx& o = out[i];
+        memcpy(o.pos, pp, 12); o.pos[3] = 1.f;
+        memcpy(o.nrm, np, 12); o.nrm[3] = 0.f;
+        memcpy(o.col, cp, 4);
+        memset(o.spec, 0, 4);
+        o.pad[0] = o.pad[1] = 0;
+        memcpy(o.uv, u0, 8);
+        memset(o.uv + 2, 0, 24);
+      }
+      return;
+    }
+    if (nrm_ok && l.col.type == 4 && uv0_ok && uv1_ok) {
+      const uint8_t* np = vsrc[l.nrm.stream] + size_t(first) * vstr[l.nrm.stream] + l.nrm.off;
+      const uint8_t* cp = vsrc[l.col.stream] + size_t(first) * vstr[l.col.stream] + l.col.off;
+      const uint8_t* u0 = vsrc[l.uv[0].stream] + size_t(first) * vstr[l.uv[0].stream] + l.uv[0].off;
+      const uint8_t* u1 = vsrc[l.uv[1].stream] + size_t(first) * vstr[l.uv[1].stream] + l.uv[1].off;
+      const uint32_t nst = vstr[l.nrm.stream], cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream], u1st = vstr[l.uv[1].stream];
+      for (uint32_t i = 0; i < count; i++, pp += pst, np += nst, cp += cst, u0 += u0st, u1 += u1st) {
+        HVtx& o = out[i];
+        memcpy(o.pos, pp, 12); o.pos[3] = 1.f;
+        memcpy(o.nrm, np, 12); o.nrm[3] = 0.f;
+        memcpy(o.col, cp, 4);
+        memset(o.spec, 0, 4);
+        o.pad[0] = o.pad[1] = 0;
+        memcpy(o.uv, u0, 8);
+        memcpy(o.uv + 2, u1, 8);
+        memset(o.uv + 4, 0, 16);
+      }
+      return;
+    }
+    if (l.nrm.type == 255 && l.col.type == 4 && uv0_ok && l.uv[1].type == 255) {
+      const uint8_t* cp = vsrc[l.col.stream] + size_t(first) * vstr[l.col.stream] + l.col.off;
+      const uint8_t* u0 = vsrc[l.uv[0].stream] + size_t(first) * vstr[l.uv[0].stream] + l.uv[0].off;
+      const uint32_t cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream];
+      for (uint32_t i = 0; i < count; i++, pp += pst, cp += cst, u0 += u0st) {
+        HVtx& o = out[i];
+        memcpy(o.pos, pp, 12); o.pos[3] = 1.f;
+        memset(o.nrm, 0, 16);
+        memcpy(o.col, cp, 4);
+        memset(o.spec, 0, 4);
+        o.pad[0] = o.pad[1] = 0;
+        memcpy(o.uv, u0, 8);
+        memset(o.uv + 2, 0, 24);
+      }
+      return;
+    }
+  }
+  // Common case (float positions/normals, D3DCOLOR, float UVs): one vertex-major pass that writes every field, no clearing pass.
+  if (pos_ok && (l.nrm.type == 255 || nrm_ok) && simple(l.col, true) && simple(l.spec, true) &&
       simple(l.uv[0], false) && simple(l.uv[1], false) && simple(l.uv[2], false) && simple(l.uv[3], false)) {
     struct Cur { const uint8_t* p; uint32_t st; bool on; };
     auto cur = [&](const Elem& e) { return e.type == 255 ? Cur{nullptr, 0, false} : Cur{vsrc[e.stream] + size_t(first) * vstr[e.stream] + e.off, vstr[e.stream], true}; };

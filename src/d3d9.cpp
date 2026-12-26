@@ -743,6 +743,23 @@ DEV(SetRenderState, 2) {
   }
   return 0;
 });
+// Native fast path for SA-MP 0.3.7-R5's 3-call fog helper at 0x300c3d41 (ecx = fog enable, cdecl).
+// Collapses 3 JIT->C++ SetRenderState transitions per material draw into 1, skipping generation bumps when unchanged.
+API("saif", SetSampFog, -1) {
+  uint32_t dev = rt.g.at<uint32_t>(0x3026eb40);
+  if (!dev) return 0;
+  uint32_t fog = rt.cpu().reg(UC_X86_REG_ECX);
+  D3DState& s = d3d_state();
+  if (s.rs[28] != fog || s.rs[35] != 0 || s.rs[140] != 3) {
+    s.rs[28] = fog;
+    s.rs[35] = 0;
+    s.rs[140] = 3;
+    s.vu_gen++;
+    s.fu_gen++;
+    s.rs_gen++;
+  }
+  return dev;
+});
 DEV(GetRenderState, 2) { rt.g.at<uint32_t>(rt.arg(2)) = rt.arg(1) < 256 ? d3d_state().rs[rt.arg(1)] : 0; return 0; });
 DEV(SetTexture, 2) { if (rt.arg(1) < 16) d3d_state().textures[rt.arg(1)] = obj_of(rt, rt.arg(2)); return 0; });
 DEV(GetTexture, 2) {

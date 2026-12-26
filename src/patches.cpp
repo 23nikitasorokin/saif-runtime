@@ -55,7 +55,7 @@ API("saif", EdgeToggle, -1) {
 });
 
 // Native RenderWare x87 RwMatrixMultiply (gta_sa.exe 0x8572a0, cdecl dst, a, b; preserves eax/ecx/edx/ebx/esi/edi/ebp).
-// Writes the 3x4 float payload (right, up, at, pos) leaving flags/padding untouched and matching original row order.
+// Writes the 3x4 float payload (right, up, at, pos) using ARM64 NEON, leaving flags/padding untouched.
 API("saif", RwMatrixMultiply, -3) {
   uint32_t orig_eax = rt.cpu().reg(UC_X86_REG_EAX);
   uint32_t dp = rt.arg(0), ap = rt.arg(1), bp = rt.arg(2);
@@ -63,27 +63,24 @@ API("saif", RwMatrixMultiply, -3) {
   const float* a = reinterpret_cast<const float*>(rt.g.ptr(ap));
   const float* b = reinterpret_cast<const float*>(rt.g.ptr(bp));
   float* d = reinterpret_cast<float*>(rt.g.ptr(dp));
-  float b00 = b[0], b01 = b[1], b02 = b[2];
-  float b10 = b[4], b11 = b[5], b12 = b[6];
-  float b20 = b[8], b21 = b[9], b22 = b[10];
-  float b30 = b[12], b31 = b[13], b32 = b[14];
-  float out[12];
-  for (int r = 0; r < 3; r++) {
-    float x = a[r * 4 + 0], y = a[r * 4 + 1], z = a[r * 4 + 2];
-    out[r * 3 + 0] = x * b00 + y * b10 + z * b20;
-    out[r * 3 + 1] = x * b01 + y * b11 + z * b21;
-    out[r * 3 + 2] = x * b02 + y * b12 + z * b22;
-  }
-  {
-    float x = a[12], y = a[13], z = a[14];
-    out[9]  = x * b00 + y * b10 + z * b20 + b30;
-    out[10] = x * b01 + y * b11 + z * b21 + b31;
-    out[11] = x * b02 + y * b12 + z * b22 + b32;
-  }
-  d[0] = out[0];  d[1] = out[1];  d[2] = out[2];
-  d[4] = out[3];  d[5] = out[4];  d[6] = out[5];
-  d[8] = out[6];  d[9] = out[7];  d[10] = out[8];
-  d[12] = out[9]; d[13] = out[10]; d[14] = out[11];
+  float32x4_t b0 = vld1q_f32(b + 0);
+  float32x4_t b1 = vld1q_f32(b + 4);
+  float32x4_t b2 = vld1q_f32(b + 8);
+  float32x4_t b3 = vld1q_f32(b + 12);
+  float32x4_t a0 = vld1q_f32(a + 0);
+  float32x4_t a1 = vld1q_f32(a + 4);
+  float32x4_t a2 = vld1q_f32(a + 8);
+  float32x4_t a3 = vld1q_f32(a + 12);
+  float32x4_t r0 = vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(b0, a0, 0), b1, a0, 1), b2, a0, 2);
+  float32x4_t r1 = vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(b0, a1, 0), b1, a1, 1), b2, a1, 2);
+  float32x4_t r2 = vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(b0, a2, 0), b1, a2, 1), b2, a2, 2);
+  float32x4_t r3 = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(b3, b0, a3, 0), b1, a3, 1), b2, a3, 2);
+  // Preserve lane 3 (RenderWare flags/padding dword at +0x0c, +0x1c, +0x2c, +0x3c).
+  float f0 = d[3], f1 = d[7], f2 = d[11], f3 = d[15];
+  vst1q_f32(d + 0,  vsetq_lane_f32(f0, r0, 3));
+  vst1q_f32(d + 4,  vsetq_lane_f32(f1, r1, 3));
+  vst1q_f32(d + 8,  vsetq_lane_f32(f2, r2, 3));
+  vst1q_f32(d + 12, vsetq_lane_f32(f3, r3, 3));
   return orig_eax;
 });
 
@@ -95,11 +92,11 @@ API("saif", CMatrixMulVec, -3) {
   const float* m = reinterpret_cast<const float*>(rt.g.ptr(mp));
   const float* v = reinterpret_cast<const float*>(rt.g.ptr(vp));
   float* out = reinterpret_cast<float*>(rt.g.ptr(out_p));
-  float vx = v[0], vy = v[1], vz = v[2];
-  float ox = (m[8]  * vz + m[4] * vy) + m[0] * vx + m[12];
-  float oy = (m[9]  * vz + m[5] * vy) + m[1] * vx + m[13];
-  float oz = (m[10] * vz + m[6] * vy) + m[2] * vx + m[14];
-  out[0] = ox; out[1] = oy; out[2] = oz;
+  float32x4_t r = vfmaq_n_f32(vld1q_f32(m + 12), vld1q_f32(m + 0), v[0]);
+  r = vfmaq_n_f32(r, vld1q_f32(m + 4), v[1]);
+  r = vfmaq_n_f32(r, vld1q_f32(m + 8), v[2]);
+  vst1_f32(out, vget_low_f32(r));
+  out[2] = vgetq_lane_f32(r, 2);
   return out_p;
 });
 
@@ -121,6 +118,22 @@ API("saif", EdgeToggle3, 0) {
     uint32_t k2 = uint32_t(b) | (uint32_t(a) << 16);
     uint32_t i = 0;
     uint32x4_t vk1 = vdupq_n_u32(k1), vk2 = vdupq_n_u32(k2);
+    for (; i + 8 <= n; i += 8) {
+      uint32x4_t v0 = vld1q_u32(p + i);
+      uint32x4_t v1 = vld1q_u32(p + i + 4);
+      uint32x4_t m0 = vorrq_u32(vceqq_u32(v0, vk1), vceqq_u32(v0, vk2));
+      uint32x4_t m1 = vorrq_u32(vceqq_u32(v1, vk1), vceqq_u32(v1, vk2));
+      if (vmaxvq_u32(vorrq_u32(m0, m1))) {
+        for (uint32_t j = 0; j < 8; j++) {
+          uint32_t idx = i + j;
+          if (p[idx] == k1 || p[idx] == k2) {
+            if (n > 1) p[idx] = p[n - 1];
+            n--;
+            return;
+          }
+        }
+      }
+    }
     for (; i + 4 <= n; i += 4) {
       uint32x4_t v = vld1q_u32(p + i);
       uint32x4_t m = vorrq_u32(vceqq_u32(v, vk1), vceqq_u32(v, vk2));

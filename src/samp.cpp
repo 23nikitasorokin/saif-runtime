@@ -165,12 +165,41 @@ void samp_tick(Runtime& rt) {
   // gang wars (CGangWars::Update), and the parked-car generators (CTheCarGenerators::Process; police station ones add cops via AddPed, which returns NULL here and crashes at 0x6d1b15). A site is only patched while it still is the original call to the expected function (the client may rewrite
   // sites; re-checked every tick).
   if (on) {
-    static const struct { uint32_t site, target; const char* what; } kSpSims[] = {{0x53c1c6, 0x4629e0, "road blocks"}, {0x53c122, 0x446610, "gang wars"}, {0x53c000, 0x49aa00, "car generators"}, {0x53c054, 0x616650, "ambient population"}};
-    // CPopulation::Update(false) at 0x53c054 (cdecl, the caller pops the pushed arg): its ambient ped generator calls AddPed, which returns NULL here, and crashes at 0x46ff3e (seen after dying and respawning, when SP resets the ped density).
+    static const struct { uint32_t site, target; const char* what; } kSpSims[] = {{0x53c1c6, 0x4629e0, "road blocks"}, {0x53c122, 0x446610, "gang wars"}, {0x53c000, 0x49aa00, "car generators"}, {0x53c030, 0x616650, "ambient population (branch 1)"}};
+    // Both CPopulation::Update call sites (0x53c030 and 0x53c054) must avoid running SP ped generation (AddPed returns NULL here and crashes at 0x46ff3e).
     for (auto& s : kSpSims) {
       uint8_t* c = rt.g.ptr(s.site);
       if (c[0] != 0xe8 || uint32_t(s.site + 5 + *reinterpret_cast<int32_t*>(c + 1)) != s.target) continue;
       memset(c, 0x90, 5); rt.jit->invalidate(); fprintf(stderr, "[samp] SP %s disabled\n", s.what);
+    }
+    // Restore CDummyObject <-> CObject conversion (CPopulation::ManageAllPopulation @ 0x616190) at 0x53c054 while skipping the CPedPool loop
+    // at 0x6162a9 (`jmp 0x6162ea`), so breakable/dynamic map objects (fences, lamp posts, vending machines) keep their collision in SA-MP.
+    {
+      static bool objcol_done = false;
+      uint8_t* ped_loop = rt.g.ptr(0x6162a9);
+      uint8_t* pop_site = rt.g.ptr(0x53c054);
+      static const uint8_t kPedLoopOrig[4] = {0x8b, 0x5c, 0x24, 0x1c};   // mov ebx, [esp+0x1c]
+      static const uint8_t kPedLoopSkip[4] = {0xeb, 0x3f, 0x90, 0x90};   // jmp 0x6162ea; nop; nop
+      static const uint8_t kPopOrig[5]     = {0xe8, 0xf7, 0xa5, 0x0d, 0x00};   // call 0x616650
+      static const uint8_t kPopManage[5]   = {0xe8, 0x37, 0xa1, 0x0d, 0x00};   // call 0x616190
+      if (!objcol_done && !memcmp(ped_loop, kPedLoopOrig, 4) && !memcmp(pop_site, kPopOrig, 5)) {
+        memcpy(ped_loop, kPedLoopSkip, 4);
+        memcpy(pop_site, kPopManage, 5);
+        rt.jit->invalidate();
+        objcol_done = true;
+        fprintf(stderr, "[samp] restored CDummyObject->CObject collision (0x53c054 -> 0x616190, ped loop skipped)\n");
+      }
+    }
+    // Disable residual SP ped speech (CPed::Say @ 0x5effe0, stdcall 6 args -> xor eax, eax; ret 0x18).
+    {
+      uint8_t* say = rt.g.ptr(0x5effe0);
+      static const uint8_t kSayOrig[5] = {0x8b, 0x44, 0x24, 0x04, 0x66};
+      static const uint8_t kSayStub[5] = {0x33, 0xc0, 0xc2, 0x18, 0x00};
+      if (!memcmp(say, kSayOrig, 5)) {
+        memcpy(say, kSayStub, 5);
+        rt.jit->invalidate();
+        fprintf(stderr, "[samp] SP ped speech disabled (CPed::Say @ 0x5effe0)\n");
+      }
     }
   }
   // The frontend-less start leaves CTimer::m_UserPause set, freezing the world; only the ESC menu (0xba67a4) may pause the game.

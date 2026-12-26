@@ -163,7 +163,8 @@ static bool uses_tex(uint op, uint a0, uint a1, uint a2) {
   return u1 || u2;
 }
 
-fragment float4 ffs(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
+template<bool AlphaTest>
+inline float4 shade_fixed_function(VOut in, constant FU& u, array<texture2d<float>, 4> tex, array<sampler, 4> smp) {
   float4 cur = in.color, temp = float4(0);
   float4 uvs[4] = {in.uv0, in.uv1, in.uv2, in.uv3};
   for (int s = 0; s < 4; s++) {
@@ -193,12 +194,20 @@ fragment float4 ffs(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<te
   if (u.params.z > 0.0) rgb = mix(u.fogcolor.rgb, rgb, in.fog);
   float4 outc = float4(saturate(rgb), cur.a);
   uint fn = uint(u.params.y);
-  if (fn != 8 && fn != 0) {
+  if (AlphaTest && fn != 8 && fn != 0) {
     float ref = u.params.x; float al = outc.a;
     bool pass = fn == 1 ? false : fn == 2 ? al < ref : fn == 3 ? al == ref : fn == 4 ? al <= ref : fn == 5 ? al > ref : fn == 6 ? al != ref : al >= ref;
     if (!pass) discard_fragment();
   }
   return outc;
+}
+
+fragment float4 ffs(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
+  return shade_fixed_function<true>(in, u, tex, smp);
+}
+
+fragment float4 ffs_no_alpha_test(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
+  return shade_fixed_function<false>(in, u, tex, smp);
 }
 
 struct BOut { float4 pos [[position]]; float2 uv; float2 p; };
@@ -484,10 +493,15 @@ struct MetalGfx : Gfx {
     return o.kind == D3DObj::Texture && o.is_rt;
   }
 
-  // GetFrontBufferData / GetRenderTargetData into a CPU-side offscreen surface (photo mode): stall, copy, nearest-scale into guest memory.
-  void readback(Runtime& rt, uint32_t dst, uint32_t src, const int32_t* sr, id<MTLTexture> override_tex = nil) {
+  // GetFrontBufferData / GetRenderTargetData into a CPU-side offscreen surface (photo mode / D3DXLoadSurfaceFromSurface): stall, copy, nearest-scale into guest memory.
+  void readback(Runtime& rt, uint32_t dst, uint32_t src, const int32_t* sr, id<MTLTexture> override_tex = nil, const int32_t* dr = nullptr) {
     D3DObj& d = d3d_obj(dst);
-    if (d.kind != D3DObj::Surface || d.parent || d.lv.empty() || fmt_bytes(d.format) != 4) return;
+    if (d.kind != D3DObj::Surface || fmt_bytes(d.format) != 4) return;
+    D3DObj* owner = d.parent ? &d3d_obj(d.parent) : &d;
+    uint32_t dlv = d.parent ? d.parent_level : 0;
+    if (dlv >= owner->lv.size()) return;
+    D3DObj::Level& l = owner->lv[dlv];
+    if (!l.data) return;
     @autoreleasepool {
       if (pend_clear_c || pend_clear_d) pass();
       end_pass();
@@ -503,19 +517,24 @@ struct MetalGfx : Gfx {
       [cb commit];
       [cb waitUntilCompleted];
       cb = nil;
-      D3DObj::Level& l = d.lv[0];
-      if (!l.data) return;
       uint32_t x0 = sr ? uint32_t(std::max(sr[0], 0)) : 0, y0 = sr ? uint32_t(std::max(sr[1], 0)) : 0;
       uint32_t x1 = sr ? std::min<uint32_t>(sr[2], sw) : sw, y1 = sr ? std::min<uint32_t>(sr[3], sh) : sh;
       if (x1 <= x0 || y1 <= y0) return;
-      uint32_t dw = std::max(d.width, 1u), dh = std::max(d.height, 1u);
+      uint32_t tw = std::max(d.width, 1u), th = std::max(d.height, 1u);
+      uint32_t dx0 = dr ? uint32_t(std::max(dr[0], 0)) : 0, dy0 = dr ? uint32_t(std::max(dr[1], 0)) : 0;
+      uint32_t dx1 = dr ? std::min<uint32_t>(dr[2], tw) : tw, dy1 = dr ? std::min<uint32_t>(dr[3], th) : th;
+      if (dx1 <= dx0 || dy1 <= dy0) return;
+      uint32_t dw = dx1 - dx0, dh = dy1 - dy0;
+      bool keep_alpha = (d.format == F_A8R8G8B8 || d.format == F_A8B8G8R8);
+      uint32_t a_mask = keep_alpha ? 0u : 0xff000000u;
       const uint8_t* p = (const uint8_t*)buf.contents;
       uint8_t* out = (uint8_t*)rt.g.ptr(l.data);
       for (uint32_t y = 0; y < dh; y++) {
         const uint32_t* row = (const uint32_t*)(p + size_t(y0 + uint64_t(y) * (y1 - y0) / dh) * sw * 4);
-        uint32_t* o = (uint32_t*)(out + size_t(y) * l.pitch);
-        for (uint32_t x = 0; x < dw; x++) o[x] = row[x0 + uint64_t(x) * (x1 - x0) / dw] | 0xff000000u;
+        uint32_t* o = (uint32_t*)(out + size_t(dy0 + y) * l.pitch) + dx0;
+        for (uint32_t x = 0; x < dw; x++) o[x] = row[x0 + uint64_t(x) * (x1 - x0) / dw] | a_mask;
       }
+      owner->version++; owner->dirty = true;
       d.version++; d.dirty = true;
     }
   }
@@ -527,7 +546,7 @@ struct MetalGfx : Gfx {
   void copy_surface(Runtime& rt, uint32_t dst, uint32_t src, const int32_t* sr, const int32_t* dr) override {
     static const bool no_copy = getenv("GTA_NO_COPY") != nullptr;   // debug
     if (no_copy) return;
-    if (gpu_target(src) && !gpu_target(dst)) { readback(rt, dst, src, sr); return; }
+    if (gpu_target(src) && !gpu_target(dst)) { readback(rt, dst, src, sr, nil, dr); return; }
     if (!gpu_target(dst) || !gpu_target(src)) return;
     @autoreleasepool {
       uint32_t sk = tgt_key(src), dk = tgt_key(dst);
@@ -781,15 +800,23 @@ struct MetalGfx : Gfx {
     return s;
   }
 
+  static bool uses_fixed_function_alpha_test(const D3DState& st) {
+    return st.rs[15] && st.rs[25] != 0 && st.rs[25] != 8;
+  }
+
+  static uint64_t fixed_function_psokey(const D3DState& st) {
+    return psokey(st) | (uint64_t(uses_fixed_function_alpha_test(st)) << 62);
+  }
+
   id<MTLRenderPipelineState> get_pso(const D3DState& st) {
     bool blend = st.rs[27]; uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }
-    uint64_t key = (blend ? (1 | uint64_t(sb) << 1 | uint64_t(db) << 6 | uint64_t(op) << 11) : 0) | uint64_t(mask) << 20;
+    uint64_t key = fixed_function_psokey(st);
     auto it = psos.find(key);
     if (it != psos.end()) return it->second;
     MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [lib newFunctionWithName:@"fvs"];
-    pd.fragmentFunction = [lib newFunctionWithName:@"ffs"];
+    pd.fragmentFunction = [lib newFunctionWithName:uses_fixed_function_alpha_test(st) ? @"ffs" : @"ffs_no_alpha_test"];
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
@@ -1470,7 +1497,7 @@ struct MetalGfx : Gfx {
       bool has[4] = {tex[0] != nil, tex[1] != nil, tex[2] != nil, tex[3] != nil};
       HFU fu; fill_fu(st, has, fu);
       id<MTLRenderCommandEncoder> e = pass();
-      id<MTLRenderPipelineState> want_pso = nil; uint64_t pkey = psokey(st);
+      id<MTLRenderPipelineState> want_pso = nil; uint64_t pkey = fixed_function_psokey(st);
       EncCache& C = ec;
       apply_state(e, st, l.transformed);
       if (st.ps) { SProg* pp = get_prog(st.ps); if (!pp) { skipped_shader++; return; } pkey = spso_key(st, 0, st.ps, 0, nullptr); want_pso = get_spso(st, pkey, nullptr, pp, nullptr, nullptr); pkey |= 1ull << 63; }

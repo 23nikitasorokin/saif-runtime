@@ -504,7 +504,9 @@ COM_METHOD("d3dx9_25", ID3DXRenderToSurface, OnResetDevice, 0) { return 0; });
 
 static constexpr uint32_t E_FAIL_ = 0x80004005;
 #define D3DX_FAIL(name, n) API("d3dx9_25", name, n) { fprintf(stderr, "[d3dx] " #name " not supported\n"); return E_FAIL_; });
-D3DX_FAIL(D3DXLoadSurfaceFromSurface, 8)
+API("d3dx9_25", D3DXLoadSurfaceFromSurface, 8) {
+  return d3d_load_surface_from_surface(rt, rt.arg(0), rt.arg(2), rt.arg(3), rt.arg(5)) ? 0 : E_FAIL_;
+});
 D3DX_FAIL(D3DXLoadSurfaceFromFileA, 8)
 API("d3dx9_25", D3DXSaveSurfaceToFileA, 5) {
   std::string host = rt.vfs.resolve_write(rt.str(rt.arg(0)), false);

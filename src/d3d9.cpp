@@ -987,6 +987,79 @@ bool d3d_save_surface(Runtime& rt, uint32_t com, uint32_t rect, uint32_t fmt, co
   }
 }
 
+bool d3d_load_surface_from_surface(Runtime& rt, uint32_t dst_com, uint32_t dst_rect, uint32_t src_com, uint32_t src_rect) {
+  if (!dst_com || !src_com) return false;
+  uint32_t did = com_user0(rt, dst_com), sid = com_user0(rt, src_com);
+  if (!did || !sid || did >= objs().size() || sid >= objs().size()) return false;
+  D3DObj& d = objs()[did];
+  D3DObj& s = objs()[sid];
+  if (d.kind != D3DObj::Surface || s.kind != D3DObj::Surface) return false;
+  int32_t sr[4], dr[4];
+  const int32_t* srp = nullptr;
+  const int32_t* drp = nullptr;
+  if (src_rect) { memcpy(sr, rt.g.ptr(src_rect), sizeof sr); srp = sr; }
+  if (dst_rect) { memcpy(dr, rt.g.ptr(dst_rect), sizeof dr); drp = dr; }
+  D3DObj *downer = nullptr, *sowner = nullptr;
+  D3DObj::Level& dl = surf_level(d, downer);
+  D3DObj::Level& sl = surf_level(s, sowner);
+  // GPU render-target/backbuffer source: copy_surface handles both GPU->GPU blit and GPU->CPU readback.
+  if (!sl.data || s.is_rt || (sowner && sowner->is_rt)) {
+    gfx()->copy_surface(rt, did, sid, srp, drp);
+    return true;
+  }
+  if (!dl.data) return false;
+  uint32_t sw = std::max(s.width, 1u), sh = std::max(s.height, 1u);
+  uint32_t dw = std::max(d.width, 1u), dh = std::max(d.height, 1u);
+  uint32_t sx0 = srp ? uint32_t(std::clamp(sr[0], 0, int32_t(sw))) : 0;
+  uint32_t sy0 = srp ? uint32_t(std::clamp(sr[1], 0, int32_t(sh))) : 0;
+  uint32_t sx1 = srp ? uint32_t(std::clamp(sr[2], 0, int32_t(sw))) : sw;
+  uint32_t sy1 = srp ? uint32_t(std::clamp(sr[3], 0, int32_t(sh))) : sh;
+  uint32_t dx0 = drp ? uint32_t(std::clamp(dr[0], 0, int32_t(dw))) : 0;
+  uint32_t dy0 = drp ? uint32_t(std::clamp(dr[1], 0, int32_t(dh))) : 0;
+  uint32_t dx1 = drp ? uint32_t(std::clamp(dr[2], 0, int32_t(dw))) : dw;
+  uint32_t dy1 = drp ? uint32_t(std::clamp(dr[3], 0, int32_t(dh))) : dh;
+  if (sx1 <= sx0 || sy1 <= sy0 || dx1 <= dx0 || dy1 <= dy0) return false;
+  uint32_t sbpp = fmt_bytes(s.format), dbpp = fmt_bytes(d.format);
+  if (sbpp == 0 || dbpp == 0 || fmt_is_compressed(s.format) || fmt_is_compressed(d.format)) return false;
+  uint32_t out_w = dx1 - dx0, out_h = dy1 - dy0;
+  const uint8_t* sp = rt.g.ptr(sl.data);
+  uint8_t* dp = rt.g.ptr(dl.data);
+  if (sbpp == dbpp && s.format == d.format) {
+    for (uint32_t y = 0; y < out_h; y++) {
+      uint32_t sy = sy0 + uint32_t(uint64_t(y) * (sy1 - sy0) / out_h);
+      const uint8_t* srow = sp + size_t(sy) * sl.pitch;
+      uint8_t* drow = dp + size_t(dy0 + y) * dl.pitch;
+      if (out_w == (sx1 - sx0)) {
+        memcpy(drow + size_t(dx0) * dbpp, srow + size_t(sx0) * sbpp, size_t(out_w) * dbpp);
+      } else {
+        for (uint32_t x = 0; x < out_w; x++) {
+          uint32_t sx = sx0 + uint32_t(uint64_t(x) * (sx1 - sx0) / out_w);
+          memcpy(drow + size_t(dx0 + x) * dbpp, srow + size_t(sx) * sbpp, dbpp);
+        }
+      }
+    }
+    downer->version++; downer->dirty = true;
+    d.version++; d.dirty = true;
+    return true;
+  }
+  if (sbpp == 4 && dbpp == 4) {
+    uint32_t a_mask = (d.format == F_A8R8G8B8 || d.format == F_A8B8G8R8) ? 0u : 0xff000000u;
+    for (uint32_t y = 0; y < out_h; y++) {
+      uint32_t sy = sy0 + uint32_t(uint64_t(y) * (sy1 - sy0) / out_h);
+      const uint32_t* srow = (const uint32_t*)(sp + size_t(sy) * sl.pitch);
+      uint32_t* drow = (uint32_t*)(dp + size_t(dy0 + y) * dl.pitch);
+      for (uint32_t x = 0; x < out_w; x++) {
+        uint32_t sx = sx0 + uint32_t(uint64_t(x) * (sx1 - sx0) / out_w);
+        drow[dx0 + x] = srow[sx] | a_mask;
+      }
+    }
+    downer->version++; downer->dirty = true;
+    d.version++; d.dirty = true;
+    return true;
+  }
+  return false;
+}
+
 static void maybe_screenshot(Runtime& rt) {
   static const char* at = getenv("GTA_SHOT_AT_MS");
   if (!at) return;

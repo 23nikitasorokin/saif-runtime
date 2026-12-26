@@ -343,10 +343,11 @@ API("kernel32", Sleep, 1) {
   uint32_t ms = rt.arg(0);
   if (rt.cur->timed_out) { rt.cur->timed_out = false; return 0; }
   if (ms == 0) { rt.yield(); return 0; }
-  // The streaming sync loop (CdStreamSync-style poll at 0x4eeeb1, `while (busy) Sleep(1)`) would cost >=1 ms per poll here; the streaming thread
-  // runs in the same cooperative scheduler, so yielding gets it the CPU right away (spawning on SA-MP servers spent ~2 s in ~5000 such polls).
+  // Keep the bounded 15-iteration SA-MP poll fast path at 0x300ad2a7 (`cmp esi, 0xf`).
+  // The GTA audio thread loop at 0x4eeeb1 (`while ([esi+0x809]) Sleep(1)`) must actually sleep;
+  // yielding there spun ~2.5M iterations/s and flooded QPC/Sleep handlers.
   { static const bool dbg = getenv("GTA_SLEEP_LOG") != nullptr; if (dbg && rt.cur->id == 1000) fprintf(stderr, "[sleep-main] %u from 0x%08x\n", ms, rt.g.at<uint32_t>(rt.cpu().esp())); }
-  if (ms == 1 && (rt.g.at<uint32_t>(rt.cpu().esp()) == 0x4eeeb1 || rt.g.at<uint32_t>(rt.cpu().esp()) == 0x300ad2a7)) { rt.yield(); return 0; }
+  if (ms == 1 && rt.g.at<uint32_t>(rt.cpu().esp()) == 0x300ad2a7) { rt.yield(); return 0; }
   if (ms >= 0x80000000u) fprintf(stderr, "[win32] Sleep(0x%x) in thread %u from 0x%08x\n", ms, rt.cur->id, rt.g.at<uint32_t>(rt.cpu().esp()));
   rt.block_until([] { return false; }, ms);
   return 0;

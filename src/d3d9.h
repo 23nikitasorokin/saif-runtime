@@ -113,5 +113,6 @@ uint32_t d3d_height();
 // Copies the (just completed) backbuffer to a PNG, box-downscaled to at most max_w pixels wide (0 = full size). Returns false on failure.
 bool d3d_save_screenshot(Runtime& rt, const char* path, uint32_t max_w, uint32_t* out_w, uint32_t* out_h);
 bool d3d_save_surface(Runtime& rt, uint32_t com, uint32_t rect, uint32_t fmt, const char* host_path);   // D3DXSaveSurfaceToFile backend
+bool d3d_load_surface_from_surface(Runtime& rt, uint32_t dst_com, uint32_t dst_rect, uint32_t src_com, uint32_t src_rect);   // D3DXLoadSurfaceFromSurface backend
 
 }  // namespace gta

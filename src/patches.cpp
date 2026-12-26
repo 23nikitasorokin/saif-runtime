@@ -103,6 +103,54 @@ API("saif", CMatrixMulVec, -3) {
   return out_p;
 });
 
+// Native 3-edge shadow-silhouette toggle for CShadowVolume (gta_sa.exe 0x70fee9..0x70ff27).
+// Collapses 3 back-to-back EdgeToggle JIT->C++ calls per front-facing triangle into 1 call with shared arr/cnt.
+API("saif", EdgeToggle3, 0) {
+  uint32_t orig_esp = rt.cpu().esp() + 4;   // caller esp before `call EdgeToggle3`
+  uint32_t arr = rt.g.at<uint32_t>(orig_esp + 0x54);
+  if (arr < 0x10000) return 0;
+  rt.cpu().set_reg(UC_X86_REG_EBP, arr);
+  uint16_t* cnt = reinterpret_cast<uint16_t*>(rt.g.ptr(orig_esp + 0x50));
+  uint32_t* p = reinterpret_cast<uint32_t*>(rt.g.ptr(arr));
+  uint16_t v0 = rt.g.at<uint16_t>(orig_esp + 0x18);
+  uint16_t v1 = rt.g.at<uint16_t>(orig_esp + 0x14);
+  uint16_t v2 = rt.g.at<uint16_t>(orig_esp + 0x20);
+  uint32_t n = *cnt;
+  auto toggle_one = [&](uint16_t a, uint16_t b) {
+    uint32_t k1 = uint32_t(a) | (uint32_t(b) << 16);
+    uint32_t k2 = uint32_t(b) | (uint32_t(a) << 16);
+    uint32_t i = 0;
+    uint32x4_t vk1 = vdupq_n_u32(k1), vk2 = vdupq_n_u32(k2);
+    for (; i + 4 <= n; i += 4) {
+      uint32x4_t v = vld1q_u32(p + i);
+      uint32x4_t m = vorrq_u32(vceqq_u32(v, vk1), vceqq_u32(v, vk2));
+      if (vmaxvq_u32(m)) {
+        for (uint32_t j = 0; j < 4; j++) {
+          uint32_t idx = i + j;
+          if (p[idx] == k1 || p[idx] == k2) {
+            if (n > 1) p[idx] = p[n - 1];
+            n--;
+            return;
+          }
+        }
+      }
+    }
+    for (; i < n; i++) {
+      if (p[i] == k1 || p[i] == k2) {
+        if (n > 1) p[i] = p[n - 1];
+        n--;
+        return;
+      }
+    }
+    p[n++] = k1;
+  };
+  toggle_one(v0, v2);
+  toggle_one(v2, v1);
+  toggle_one(v1, v0);
+  *cnt = uint16_t(n);
+  return 0;
+});
+
 // Native CSimpleTransform::operator*(const CVector&) (gta_sa.exe 0x54ece0, cdecl out, place, v).
 API("saif", SimpleTransformMulVec, -3) {
   uint32_t out_p = rt.arg(0), pl_p = rt.arg(1), vp = rt.arg(2);
@@ -293,6 +341,16 @@ void apply_guest_patches(Runtime& rt) {
       uint32_t t = rt.make_thunk("saif", "RwMatrixMultiply");
       m[0] = 0xe9; uint32_t rel = t - (0x8572a0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] RwMatrixMultiply intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t et3_orig[16] = {0x8b, 0x44, 0x24, 0x20, 0x8b, 0x6c, 0x24, 0x54, 0x8b, 0x7c, 0x24, 0x18, 0x50, 0x8d, 0x54, 0x24};
+    uint8_t* m = rt.g.ptr(0x70fee9);
+    if (!memcmp(m, et3_orig, sizeof et3_orig)) {
+      uint32_t t = rt.make_thunk("saif", "EdgeToggle3");
+      m[0] = 0xe8; uint32_t rel = t - (0x70fee9 + 5); memcpy(m + 1, &rel, 4);
+      static const uint8_t tail[11] = {0x8b, 0x46, 0x0c, 0x8b, 0x56, 0x08, 0x8d, 0x48, 0x03, 0xeb, 0x3a};
+      memcpy(m + 5, tail, sizeof tail);
+    } else fprintf(stderr, "[patch] EdgeToggle3 intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
     static const uint8_t st_fn[] = {0x8b, 0x44, 0x24, 0x08, 0xd9, 0x40, 0x0c, 0x8b, 0x4c, 0x24, 0x0c, 0xd9, 0xff};

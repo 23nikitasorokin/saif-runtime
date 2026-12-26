@@ -864,7 +864,18 @@ struct MetalGfx : Gfx {
     return (uint8_t*)(*buf).contents;
   }
 
-  id<MTLRenderCommandEncoder> pass() {
+  std::vector<id<MTLBuffer>> overflow_bufs;
+  uint8_t* ring_alloc_fast(size_t n, __unsafe_unretained id<MTLBuffer>* buf, size_t* off) {
+    size_t a = (pool_used + 255) & ~size_t(255);
+    if (a + n <= kPool) { pool_used = a + n; *off = a; *buf = pool[pool_cur]; return (uint8_t*)pool[pool_cur].contents + a; }
+    *off = 0;
+    id<MTLBuffer> nb = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    overflow_bufs.push_back(nb);
+    *buf = nb;
+    return (uint8_t*)nb.contents;
+  }
+
+  __unsafe_unretained id<MTLRenderCommandEncoder> pass() {
     if (enc) return enc;
     ensure_cb();
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -893,7 +904,7 @@ struct MetalGfx : Gfx {
     }
   }
 
-  id<MTLTexture> get_texture(Runtime& rt, uint32_t id) {
+  __unsafe_unretained id<MTLTexture> get_texture(Runtime& rt, uint32_t id) {
     D3DObj& o = d3d_obj(id);
     if (o.kind != D3DObj::Texture) return nil;
     if (o.is_rt) return ensure_tgt(id)->color;
@@ -1416,7 +1427,7 @@ struct MetalGfx : Gfx {
       uint32_t vstart = (!dc.indexed ? uint32_t(int64_t(dc.base_vertex) - rebase) : 0);
       if (fan && !dc.indexed) {}
       // encoder state
-      id<MTLRenderCommandEncoder> e = pass();
+      __unsafe_unretained id<MTLRenderCommandEncoder> e = pass();
       EncCache& C = ec;
       apply_state(e, st, false);
       uint32_t decl_id = st.vdecl;
@@ -1448,7 +1459,7 @@ struct MetalGfx : Gfx {
   }
   uint64_t n_shader_draws = 0;
 
-  void apply_state(id<MTLRenderCommandEncoder> e, const D3DState& st, bool transformed) {
+  void apply_state(__unsafe_unretained id<MTLRenderCommandEncoder> e, const D3DState& st, bool transformed) {
     EncCache& C = ec;
     if (!C.valid) { C = EncCache(); C.valid = true; [e setFrontFacingWinding:MTLWindingClockwise]; }
     else if (C.have_misc && C.rs_gen == st.rs_gen && C.rs_xform == transformed) return;
@@ -1570,7 +1581,7 @@ struct MetalGfx : Gfx {
     const D3DObj* ib = (dc.indexed && !dc.up_indices) ? &d3d_obj(st.index_buffer) : nullptr;
     const bool ib32 = dc.up_indices ? dc.up_index32 : (ib && ib->format == F_INDEX32);
 
-    id<MTLBuffer> vbuf = nil, ibuf = nil; size_t voff = 0, ioff = 0;
+    __unsafe_unretained id<MTLBuffer> vbuf = nil, ibuf = nil; size_t voff = 0, ioff = 0;
     bool indexed_draw = false, idx32 = ib32; uint32_t draw_count = icount; int32_t base_vtx = 0;
 
     // Static path: vertex buffers are converted once into a cached HVtx array and updated per locked range; the guest index buffer is mirrored
@@ -1702,18 +1713,18 @@ struct MetalGfx : Gfx {
         if (int64_t(hi) > vmax) { skipped_other++; why[5]++; return; }
       }
       uint32_t nvert = hi - lo + 1; n_dyn_verts += nvert;
-      HVtx* outv = (HVtx*)ring_alloc(size_t(nvert) * sizeof(HVtx), &vbuf, &voff);
+      HVtx* outv = (HVtx*)ring_alloc_fast(size_t(nvert) * sizeof(HVtx), &vbuf, &voff);
       convert_vertices(l, vsrc, vstr, lo, nvert, outv);
       if (dc.indexed && !fan) {   // indices are copied untouched; the base vertex shifts them onto the converted range
         indexed_draw = true;
         const uint8_t* isrc = dc.up_indices ? dc.up_indices : (const uint8_t*)rt.g.ptr(ib->data) + size_t(dc.start_index) * (ib32 ? 4 : 2);
         size_t bytes = size_t(icount) * (ib32 ? 4 : 2);
-        memcpy(ring_alloc(bytes, &ibuf, &ioff), isrc, bytes);
+        memcpy(ring_alloc_fast(bytes, &ibuf, &ioff), isrc, bytes);
         base_vtx = int32_t(int64_t(dc.base_vertex) - int64_t(lo));
       } else if (fan) {
         indexed_draw = true;
         bool wide = nvert > 65535;
-        uint8_t* ip = ring_alloc(size_t(n) * 3 * (wide ? 4 : 2), &ibuf, &ioff);
+        uint8_t* ip = ring_alloc_fast(size_t(n) * 3 * (wide ? 4 : 2), &ibuf, &ioff);
         auto put = [&](uint32_t i, uint32_t v) { if (wide) ((uint32_t*)ip)[i] = v; else ((uint16_t*)ip)[i] = uint16_t(v); };
         for (uint32_t i = 0; i < n; i++) { put(i * 3, dc.indexed ? src_index(0) - lo : 0); put(i * 3 + 1, dc.indexed ? src_index(i + 1) - lo : i + 1); put(i * 3 + 2, dc.indexed ? src_index(i + 2) - lo : i + 2); }
         draw_count = n * 3; idx32 = wide;
@@ -1727,7 +1738,7 @@ struct MetalGfx : Gfx {
       for (int s = 0; s < 4; s++) tex[s] = (st.textures[s] && st.tss[s][1] != 1) ? get_texture(rt, st.textures[s]) : nil;
       bool has[4] = {tex[0] != nil, tex[1] != nil, tex[2] != nil, tex[3] != nil};
       uint8_t has_mask = uint8_t((has[0] ? 1 : 0) | (has[1] ? 2 : 0) | (has[2] ? 4 : 0) | (has[3] ? 8 : 0));
-      id<MTLRenderCommandEncoder> e = pass();
+      __unsafe_unretained id<MTLRenderCommandEncoder> e = pass();
       EncCache& C = ec;
       apply_state(e, st, l.transformed);
       if (st.ps) {
@@ -1866,6 +1877,7 @@ struct MetalGfx : Gfx {
       }
       [cb commit];
       cb = nil;
+      if (!overflow_bufs.empty()) overflow_bufs.clear();
       // SA-MP's join/connect screen draws only the UI (no world pass clears colour), so the cached chat texture would blend over the previous
       // frame and leave scrolled lines behind as ghosts. Treat the backbuffer as discarded after present there; singleplayer keeps its contents.
       if (static const bool samp = samp_enabled(); samp) { pend_clear_c = true; pend_color = MTLClearColorMake(0, 0, 0, 1); }

@@ -158,6 +158,16 @@ void samp_after_window_created(Runtime& rt) {
   if (!samp_enabled()) return;
   uint8_t& b = rt.g.at<uint8_t>(kInitImageList);
   if (b == 0xc3) { b = 0xb8; rt.jit->invalidate(); }
+  // Raise CPools::ms_pEventPool (0xb744ac) from vanilla 200 to 2000 before CPools::Initialise runs.
+  // Crowded SA-MP servers (60+ animated actors/players) exhaust 200 event slots and crash at 0x4b5d83 (NULL+0x2c).
+  uint8_t* ep = rt.g.ptr(0x551176);
+  static const uint8_t kEvPoolOrig[5] = {0x68, 0xc8, 0x00, 0x00, 0x00};
+  if (!memcmp(ep, kEvPoolOrig, 5)) {
+    uint32_t new_cap = 2000;
+    memcpy(ep + 1, &new_cap, 4);
+    rt.jit->invalidate();
+    fprintf(stderr, "[samp] raised CEventPool capacity 200 -> 2000 (0x551176)\n");
+  }
 }
 
 // Entering GS_PLAYING_GAME the stock new-game path leaves the screen fully faded out (alpha 255) for the script to fade in. The client draws and
@@ -378,7 +388,17 @@ void samp_tick(Runtime& rt) {
         fprintf(stderr, "[samp] SP police crime scanner trigger disabled (0x562120)\n");
       }
     }
-    // Guard CAEPedAudioEntity (0x4e7529) against NULL ped->m_pIntelligence ([esi+0x47c]):
+    // Guard CEvent::Clone NULL dereference (0x4b5d72 -> 0x4b5d96): when CEventPool is exhausted, return NULL
+    // instead of falling through to `mov [eax+0x2c], ecx` at 0x4b5d83 (SIGBUS at 0x700000002c).
+    {
+      uint8_t* ev_jz = rt.g.ptr(0x4b5d72);
+      static const uint8_t kEvJzOrig[4] = {0x74, 0x0a, 0x56, 0x8b};
+      if (!memcmp(ev_jz, kEvJzOrig, 4)) {
+        ev_jz[1] = 0x22;
+        rt.jit->invalidate();
+        fprintf(stderr, "[samp] guarded CEvent::Clone NULL deref (0x4b5d72: jz 0x4b5d96)\n");
+      }
+    }
     // remote/dummy peds in SA-MP can reach 0x4e7529 with m_pIntelligence == 0, which crashed at 0x6819d2 (NULL + 0x4).
     {
       static bool intel_guard_done = false;

@@ -496,13 +496,11 @@ void samp_tick(Runtime& rt) {
       put({0x6a, 0x00, 0xff, 0x35}); imm(0xb7cd98); put({0xe8}); imm(0x5a82c0 - (stub + n + 4));   // push 0; push [CWorld::Players[0].ped]; call RebuildPlayer
       put({0x83, 0xc4, 0x08, 0xa0}); imm(stub + 0x801); put({0xa2}); imm(0x5a82c0);   // add esp,8; mov al,[saved]; mov [5a82c0],al
       { uint32_t d = uint32_t(n - je - 4); memcpy(c + je, &d, 4); }
-      // One-shot registration of SAIF client commands (/reconnect, /rec) via CCmdWindow::AddCmdProc (0x30069770).
+      // One-shot registration of SAIF client command (/reconnect) via CCmdWindow::AddCmdProc (0x30069770).
       const uint32_t rec_flag = stub + 0x802;
-      const uint32_t rec_name1 = stub + 0xa00;
-      const uint32_t rec_name2 = stub + 0xa10;
+      const uint32_t rec_name = stub + 0xa00;
       const uint32_t rec_fn = stub + 0xa20;
-      strcpy(reinterpret_cast<char*>(rt.g.ptr(rec_name1)), "reconnect");
-      strcpy(reinterpret_cast<char*>(rt.g.ptr(rec_name2)), "rec");
+      strcpy(reinterpret_cast<char*>(rt.g.ptr(rec_name)), "reconnect");
       {
         uint8_t* h = rt.g.ptr(rec_fn);
         size_t hn = 0;
@@ -523,10 +521,7 @@ void samp_tick(Runtime& rt) {
       put({0x8b, 0x0d}); imm(0x3026eb84);                          // mov ecx, [pCmdWindow]
       put({0x85, 0xc9, 0x0f, 0x84});                               // test ecx, ecx; jz rec_done (near)
       size_t r_je2 = n; n += 4;
-      put({0x68}); imm(rec_fn); put({0x68}); imm(rec_name1);       // push rec_fn; push "reconnect"
-      put({0xb8}); imm(0x30069770); put({0xff, 0xd0});             // call CCmdWindow::AddCmdProc (ret 8)
-      put({0x8b, 0x0d}); imm(0x3026eb84);                          // mov ecx, [pCmdWindow]
-      put({0x68}); imm(rec_fn); put({0x68}); imm(rec_name2);       // push rec_fn; push "rec"
+      put({0x68}); imm(rec_fn); put({0x68}); imm(rec_name);        // push rec_fn; push "reconnect"
       put({0xb8}); imm(0x30069770); put({0xff, 0xd0});             // call CCmdWindow::AddCmdProc (ret 8)
       { uint32_t d = uint32_t(n - r_je - 4); memcpy(c + r_je, &d, 4); }
       { uint32_t d = uint32_t(n - r_je2 - 4); memcpy(c + r_je2, &d, 4); }
@@ -541,7 +536,7 @@ void samp_tick(Runtime& rt) {
       if (!memcmp(rt.g.ptr(0x30069770), kAddCmdOrig, sizeof kAddCmdOrig) &&
           !memcmp(rt.g.ptr(0x3000acf0), kConnLostOrig, sizeof kConnLostOrig)) {
         rt.g.at<uint8_t>(stub + 0x802) = 1;
-        fprintf(stderr, "[samp] registered /reconnect and /rec client commands (R5)\n");
+        fprintf(stderr, "[samp] registered /reconnect client command (R5)\n");
       }
       rec_cmd_done = true;
     }

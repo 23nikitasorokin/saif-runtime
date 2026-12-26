@@ -1,5 +1,6 @@
 // Small in-memory patches applied to the guest image after it is loaded (the game install is never modified on disk).
 // Every patch checks the original bytes first, so a different gta_sa.exe build is left alone.
+#include <arm_neon.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,18 +21,69 @@ API("saif", EdgeToggle, -1) {
   uint16_t a = uint16_t(c.reg(UC_X86_REG_EDI)), b = uint16_t(rt.arg(0));
   if (!arr || cnt_p < 0x10000) return 0;   // null-page guard like the other handlers
   uint16_t* cnt = (uint16_t*)rt.g.ptr(cnt_p);
-  uint16_t* p = (uint16_t*)rt.g.ptr(arr);
+  uint32_t* p = (uint32_t*)rt.g.ptr(arr);
   uint32_t n = *cnt;
-  for (uint32_t i = 0; i < n; i++) {
-    if ((p[2 * i] == a && p[2 * i + 1] == b) || (p[2 * i] == b && p[2 * i + 1] == a)) {
-      if (n > 1) { p[2 * i] = p[2 * n - 2]; p[2 * i + 1] = p[2 * n - 1]; }
+  uint32_t k1 = uint32_t(a) | (uint32_t(b) << 16);
+  uint32_t k2 = uint32_t(b) | (uint32_t(a) << 16);
+  uint32_t i = 0;
+  uint32x4_t vk1 = vdupq_n_u32(k1), vk2 = vdupq_n_u32(k2);
+  for (; i + 4 <= n; i += 4) {
+    uint32x4_t v = vld1q_u32(p + i);
+    uint32x4_t m = vorrq_u32(vceqq_u32(v, vk1), vceqq_u32(v, vk2));
+    if (vmaxvq_u32(m)) {
+      for (uint32_t j = 0; j < 4; j++) {
+        uint32_t idx = i + j;
+        if (p[idx] == k1 || p[idx] == k2) {
+          if (n > 1) p[idx] = p[n - 1];
+          (*cnt)--;
+          return idx;
+        }
+      }
+    }
+  }
+  for (; i < n; i++) {
+    if (p[i] == k1 || p[i] == k2) {
+      if (n > 1) p[i] = p[n - 1];
       (*cnt)--;
       return i;
     }
   }
-  p[2 * n] = a; p[2 * n + 1] = b;
+  p[n] = k1;
   (*cnt)++;
   return n;
+});
+
+// Native RenderWare x87 RwMatrixMultiply (gta_sa.exe 0x8572a0, cdecl dst, a, b; preserves eax/ecx/edx/ebx/esi/edi/ebp).
+// Writes the 3x4 float payload (right, up, at, pos) leaving flags/padding untouched and matching original row order.
+API("saif", RwMatrixMultiply, -3) {
+  uint32_t orig_eax = rt.cpu().reg(UC_X86_REG_EAX);
+  uint32_t dp = rt.arg(0), ap = rt.arg(1), bp = rt.arg(2);
+  if (dp < 0x10000 || ap < 0x10000 || bp < 0x10000) return orig_eax;
+  const float* a = reinterpret_cast<const float*>(rt.g.ptr(ap));
+  const float* b = reinterpret_cast<const float*>(rt.g.ptr(bp));
+  float* d = reinterpret_cast<float*>(rt.g.ptr(dp));
+  float b00 = b[0], b01 = b[1], b02 = b[2];
+  float b10 = b[4], b11 = b[5], b12 = b[6];
+  float b20 = b[8], b21 = b[9], b22 = b[10];
+  float b30 = b[12], b31 = b[13], b32 = b[14];
+  float out[12];
+  for (int r = 0; r < 3; r++) {
+    float x = a[r * 4 + 0], y = a[r * 4 + 1], z = a[r * 4 + 2];
+    out[r * 3 + 0] = x * b00 + y * b10 + z * b20;
+    out[r * 3 + 1] = x * b01 + y * b11 + z * b21;
+    out[r * 3 + 2] = x * b02 + y * b12 + z * b22;
+  }
+  {
+    float x = a[12], y = a[13], z = a[14];
+    out[9]  = x * b00 + y * b10 + z * b20 + b30;
+    out[10] = x * b01 + y * b11 + z * b21 + b31;
+    out[11] = x * b02 + y * b12 + z * b22 + b32;
+  }
+  d[0] = out[0];  d[1] = out[1];  d[2] = out[2];
+  d[4] = out[3];  d[5] = out[4];  d[6] = out[5];
+  d[8] = out[6];  d[9] = out[7];  d[10] = out[8];
+  d[12] = out[9]; d[13] = out[10]; d[14] = out[11];
+  return orig_eax;
 });
 
 // Native version of the CRT's _stricmp core (gta_sa.exe 0x82abc0, cdecl a, b; ASCII fold; returns -1/0/1). The game's name lookups (animation
@@ -85,6 +137,14 @@ void apply_guest_patches(Runtime& rt) {
       uint32_t t = rt.make_thunk("saif", "EdgeToggle");
       m[0] = 0xe9; uint32_t rel = t - (0x70fa70 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] edge toggle intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t mat_fn[] = {0x55, 0x8b, 0xec, 0x50, 0x53, 0x51, 0x8b, 0x5d, 0x10, 0x8b, 0x45, 0x0c};   // push ebp; mov ebp,esp; push eax/ebx/ecx; mov ebx,[ebp+0x10]; mov eax,[ebp+0xc]
+    uint8_t* m = rt.g.ptr(0x8572a0);
+    if (!memcmp(m, mat_fn, sizeof mat_fn)) {
+      uint32_t t = rt.make_thunk("saif", "RwMatrixMultiply");
+      m[0] = 0xe9; uint32_t rel = t - (0x8572a0 + 5); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] RwMatrixMultiply intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
     static const uint8_t cmp_fn[] = {0x55, 0x8b, 0xec, 0x57, 0x56, 0x53, 0x8b, 0x75, 0x0c, 0x8b, 0x7d, 0x08, 0xb0, 0xff};   // push ebp; mov ebp,esp; push edi/esi/ebx; mov esi,[ebp+c]; mov edi,[ebp+8]; mov al,ff

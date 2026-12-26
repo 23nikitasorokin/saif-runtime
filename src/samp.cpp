@@ -242,6 +242,23 @@ void samp_tick(Runtime& rt) {
         }
       }
     }
+    // Native CObjectPool::FindFromGtaPtr (0x300129d0) — #1 hottest loop inside samp.dll at City Hall.
+    if (!getenv("GTA_NO_INTRINSICS")) {
+      static bool objfind_hook_done = false;
+      if (!objfind_hook_done) {
+        uint8_t* site = rt.g.ptr(0x300129d0);
+        static const uint8_t kObjFindOrig[14] = {0x53, 0x56, 0x57, 0x8b, 0x39, 0xba, 0x01, 0x00, 0x00, 0x00, 0x3b, 0xfa, 0x7c, 0x1d};
+        if (!memcmp(site, kObjFindOrig, sizeof kObjFindOrig)) {
+          uint32_t t = rt.make_thunk("saif", "SampObjFindByGtaPtr");
+          site[0] = 0xe9;
+          int32_t rel = int32_t(t - (0x300129d0 + 5));
+          memcpy(site + 1, &rel, 4);
+          rt.jit->invalidate();
+          objfind_hook_done = true;
+          fprintf(stderr, "[samp] hooked SampObjFindByGtaPtr fast path (0x300129d0)\n");
+        }
+      }
+    }
     // Disable leftover Rockstar debug QPC timers (CDebugTimer::Start @ 0x53d050, Stop @ 0x53d070 -> ret 4).
     {
       uint8_t* t0 = rt.g.ptr(0x53d050);

@@ -86,6 +86,39 @@ API("saif", RwMatrixMultiply, -3) {
   return orig_eax;
 });
 
+// Native CVector operator*(const CMatrix& m, const CVector& v) (gta_sa.exe 0x59c890, cdecl out, m, v; returns out).
+// Eliminates heavy x87 FPU JIT sequences in City Hall crowd/object transforms.
+API("saif", CMatrixMulVec, -3) {
+  uint32_t out_p = rt.arg(0), mp = rt.arg(1), vp = rt.arg(2);
+  if (out_p < 0x10000 || mp < 0x10000 || vp < 0x10000) return out_p;
+  const float* m = reinterpret_cast<const float*>(rt.g.ptr(mp));
+  const float* v = reinterpret_cast<const float*>(rt.g.ptr(vp));
+  float* out = reinterpret_cast<float*>(rt.g.ptr(out_p));
+  float vx = v[0], vy = v[1], vz = v[2];
+  float ox = (m[8]  * vz + m[4] * vy) + m[0] * vx + m[12];
+  float oy = (m[9]  * vz + m[5] * vy) + m[1] * vx + m[13];
+  float oz = (m[10] * vz + m[6] * vy) + m[2] * vx + m[14];
+  out[0] = ox; out[1] = oy; out[2] = oz;
+  return out_p;
+});
+
+// Native CObjectPool::FindFromGtaPtr(CEntity* pEntity) (samp.dll 0.3.7-R5 +0x129d0, thiscall, ret 4).
+// Replaces O(1000) JIT linear scan over SA-MP objects with native ARM64 loop.
+API("saif", SampObjFindByGtaPtr, 1) {
+  uint32_t pool = rt.cpu().reg(UC_X86_REG_ECX);
+  uint32_t ent = rt.arg(0);
+  if (pool < 0x10000) return 0;
+  int32_t max_idx = rt.g.at<int32_t>(pool);
+  if (max_idx < 1) return 0;
+  if (max_idx > 2048) max_idx = 2048;
+  const uint32_t* objs = reinterpret_cast<const uint32_t*>(rt.g.ptr(pool + 0xfa4));
+  for (int32_t i = 1; i <= max_idx; i++) {
+    uint32_t obj = objs[i];
+    if (obj > 0x10000 && rt.g.at<uint32_t>(obj + 0x40) == ent) return obj;
+  }
+  return 0;
+});
+
 // Native version of the CRT's _stricmp core (gta_sa.exe 0x82abc0, cdecl a, b; ASCII fold; returns -1/0/1). The game's name lookups (animation
 // blocks, models, TXDs) run it thousands of times in a row, which froze the main thread for seconds when spawning on SA-MP servers.
 API("saif", StrICmp, -2) {
@@ -145,6 +178,14 @@ void apply_guest_patches(Runtime& rt) {
       uint32_t t = rt.make_thunk("saif", "RwMatrixMultiply");
       m[0] = 0xe9; uint32_t rel = t - (0x8572a0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] RwMatrixMultiply intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t matvec_fn[] = {0x83, 0xec, 0x0c, 0x8b, 0x44, 0x24, 0x14, 0x8b, 0x4c, 0x24, 0x18, 0xd9, 0x40, 0x20};
+    uint8_t* m = rt.g.ptr(0x59c890);
+    if (!memcmp(m, matvec_fn, sizeof matvec_fn)) {
+      uint32_t t = rt.make_thunk("saif", "CMatrixMulVec");
+      m[0] = 0xe9; uint32_t rel = t - (0x59c890 + 5); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] CMatrixMulVec intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
     static const uint8_t cmp_fn[] = {0x55, 0x8b, 0xec, 0x57, 0x56, 0x53, 0x8b, 0x75, 0x0c, 0x8b, 0x7d, 0x08, 0xb0, 0xff};   // push ebp; mov ebp,esp; push edi/esi/ebx; mov esi,[ebp+c]; mov edi,[ebp+8]; mov al,ff

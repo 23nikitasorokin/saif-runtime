@@ -195,6 +195,21 @@ void samp_tick(Runtime& rt) {
         fprintf(stderr, "[samp] restored CDummyObject->CObject collision (0x53c054 -> 0x616190, ped loop skipped)\n");
       }
     }
+    // Disable leftover Rockstar debug QPC timers (CDebugTimer::Start @ 0x53d050, Stop @ 0x53d070 -> ret 4).
+    {
+      uint8_t* t0 = rt.g.ptr(0x53d050);
+      uint8_t* t1 = rt.g.ptr(0x53d070);
+      static const uint8_t kT0Orig[3] = {0x56, 0x8b, 0xf1};   // push esi; mov esi, ecx
+      static const uint8_t kT1Orig[3] = {0x56, 0x57, 0x8b};   // push esi; push edi; mov ...
+      static const uint8_t kRet4[3]   = {0xc2, 0x04, 0x00};   // ret 4
+      bool patched = false;
+      if (!memcmp(t0, kT0Orig, 3)) { memcpy(t0, kRet4, 3); patched = true; }
+      if (!memcmp(t1, kT1Orig, 3)) { memcpy(t1, kRet4, 3); patched = true; }
+      if (patched) {
+        rt.jit->invalidate();
+        fprintf(stderr, "[samp] disabled leftover CDebugTimer QPC calls (0x53d050/0x53d070)\n");
+      }
+    }
     // Disable residual SP ped speech (CPed::Say @ 0x5effe0, stdcall 6 args -> xor eax, eax; ret 0x18).
     {
       uint8_t* say = rt.g.ptr(0x5effe0);

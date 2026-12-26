@@ -42,17 +42,18 @@ struct VOut { float4 pos [[position]]; float4 color [[user(locn0)]]; float4 spec
 
 static float4 pick(uint src, float4 mat, float4 c1, float4 c2) { return src == 1 ? c1 : src == 2 ? c2 : mat; }
 
-vertex VOut fvs(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant VU& u [[buffer(1)]]) {
+template<int Stages>
+inline VOut shade_vs(uint vid, const device Vtx* v, constant VU& u) {
   Vtx in = v[vid];
   VOut o;
   float4 vcol = float4(in.col.zyxw) / 255.0, vspec = float4(in.spec.zyxw) / 255.0;
   float4 uvs[4] = {float4(in.uv01.xy, 0, 1), float4(in.uv01.zw, 0, 1), float4(in.uv23.xy, 0, 1), float4(in.uv23.zw, 0, 1)};
-  float4 uvo[4];
+  float4 uvo[4] = {float4(0, 0, 0, 1), float4(0, 0, 0, 1), float4(0, 0, 0, 1), float4(0, 0, 0, 1)};
   o.fog = 1.0;
   if (u.flags.x & 1) {
     o.pos = float4(in.pos.x / u.vp.x * 2.0 - 1.0, 1.0 - in.pos.y / u.vp.y * 2.0, clamp(in.pos.z, 0.0, 1.0), 1.0);
     o.color = vcol; o.spec = vspec;
-    for (int s = 0; s < 4; s++) uvo[s] = float4(uvs[min(u.tc[s].x & 0xffffu, 3u)].xy, 0, 1);
+    for (int s = 0; s < Stages; s++) uvo[s] = float4(uvs[min(u.tc[s].x & 0xffffu, 3u)].xy, 0, 1);
   } else {
     float4 pv = u.view * (u.world * float4(in.pos.xyz, 1.0));
     o.pos = u.proj * pv;
@@ -97,7 +98,7 @@ vertex VOut fvs(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], const
     } else { o.color = vcol; o.spec = vspec; }
     float3 e = normalize(pv.xyz);
     float3 refl = e - 2.0 * dot(e, n) * n;
-    for (int s = 0; s < 4; s++) {
+    for (int s = 0; s < Stages; s++) {
       uint gen = u.tc[s].y, cnt = u.tc[s].z;
       float4 c;
       if (gen == 0) c = float4(uvs[min(u.tc[s].x & 0xffffu, 3u)].xy, 1.0, 0.0);
@@ -122,6 +123,10 @@ vertex VOut fvs(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], const
   o.uv0 = uvo[0]; o.uv1 = uvo[1]; o.uv2 = uvo[2]; o.uv3 = uvo[3];
   return o;
 }
+
+vertex VOut fvs(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant VU& u [[buffer(1)]]) { return shade_vs<4>(vid, v, u); }
+vertex VOut fvs_2s(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant VU& u [[buffer(1)]]) { return shade_vs<2>(vid, v, u); }
+vertex VOut fvs_1s(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant VU& u [[buffer(1)]]) { return shade_vs<1>(vid, v, u); }
 
 struct FU {
   float4 tfactor, fogcolor, params;  // params: x alpha ref, y alpha func (1..8), z fog enable, w specular enable
@@ -893,6 +898,12 @@ struct MetalGfx : Gfx {
     uint64_t key = fixed_function_psokey(st, has_tex);
     auto it = psos.find(key);
     if (it != psos.end()) return it->second;
+    static NSString* const kVertNames[8] = {
+      @"fvs", @"fvs",
+      @"fvs_1s", @"fvs_1s",
+      @"fvs_1s", @"fvs_1s",
+      @"fvs_2s", @"fvs_2s",
+    };
     static NSString* const kFragNames[8] = {
       @"ffs", @"ffs_no_alpha_test",
       @"ffs_1s_at", @"ffs_1s_opaque",
@@ -900,7 +911,7 @@ struct MetalGfx : Gfx {
       @"ffs_2s_at", @"ffs_2s_opaque",
     };
     MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = [lib newFunctionWithName:@"fvs"];
+    pd.vertexFunction = [lib newFunctionWithName:kVertNames[v & 7]];
     pd.fragmentFunction = [lib newFunctionWithName:kFragNames[v & 7]];
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
@@ -1576,7 +1587,8 @@ struct MetalGfx : Gfx {
     }
     @autoreleasepool {
       ensure_cb();
-      id<MTLTexture> tex[4];
+      // Borrowed pointers avoid 4x ARC retain/release churn per draw call (~400k-600k draws/5s); textures stay alive in `textures` / `EncCache`.
+      __unsafe_unretained id<MTLTexture> tex[4];
       for (int s = 0; s < 4; s++) tex[s] = (st.textures[s] && st.tss[s][1] != 1) ? get_texture(rt, st.textures[s]) : nil;
       HVU vu; fill_vu(st, l, vu);
       bool has[4] = {tex[0] != nil, tex[1] != nil, tex[2] != nil, tex[3] != nil};
@@ -1594,7 +1606,7 @@ struct MetalGfx : Gfx {
       else {
         if (!C.have_fu || memcmp(&fu, &C.fu, sizeof fu)) { C.fu = fu; C.have_fu = true; [e setFragmentBytes:&fu length:sizeof fu atIndex:1]; }
         for (int s = 0; s < 4; s++) {
-          id<MTLTexture> t = tex[s] ? tex[s] : white;
+          __unsafe_unretained id<MTLTexture> t = tex[s] ? tex[s] : white;
           if (t != C.tex[s]) { C.tex[s] = t; [e setFragmentTexture:t atIndex:s]; }
           uint32_t skey = samplerkey(st, s);
           if (skey != C.smp_key[s] || !C.smp[s]) { C.smp[s] = get_sampler(st, s); C.smp_key[s] = skey; [e setFragmentSamplerState:C.smp[s] atIndex:s]; }
@@ -1637,10 +1649,11 @@ struct MetalGfx : Gfx {
             [e setFragmentTexture:splash_cover_tex atIndex:0];
             [e setFragmentSamplerState:blit_smp atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            // Smooth left-to-right filling progress bar while waiting for SA-MP to finish connecting.
+            // Smooth steady left-to-right filling bar (~6 s ease to 92%) while waiting for SA-MP to finish connecting.
             static auto bar_t0 = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - bar_t0).count();
-            float fill = float(0.95 * (1.0 - std::exp(-elapsed / 1.8)));
+            double u = std::clamp(elapsed / 6.0, 0.0, 1.0);
+            float fill = float(0.92 * (u * (2.0 - u)));
             float bh = std::max(5.0f, float(dh) / 160.0f) / float(dh);
             float bar_rect[4] = {0.0f, 1.0f - bh, std::max(0.02f, fill), bh};
             [e setVertexBytes:bar_rect length:sizeof bar_rect atIndex:0];

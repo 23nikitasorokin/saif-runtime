@@ -81,6 +81,8 @@ void splash_show() {
   char ver[128];
   snprintf(ver, sizeof ver, "Saif v%s (%s)", SAIF_VERSION, SAIF_GIT_HASH);
   platform_draw_splash_label(base.data(), cw, ch, ver);
+  // Present clean no-bar logo frame first so SA-MP's pre-connect cover never freezes a partial progress bar.
+  gfx()->present_image(base.data(), uint32_t(cw), uint32_t(ch));
 
   // Crisp fast splash (~0.75 s total) instead of the old fake 7-15 s random stall.
   const double t_in = 0.2, t_load = 0.3, t_fill = 0.05, t_out = 0.2;
@@ -95,18 +97,12 @@ void splash_show() {
     f = f * f * (3 - 2 * f);   // smoothstep
     unsigned k = unsigned(f * 256);
     out = base;
-    int fill = int(progress((t - t_in) / t_load) * cw);
-    for (int y = ch - bar_h; y < ch; y++)
-      for (int x = 0; x < cw; x++) {
-        uint8_t v = x < fill ? 235 : track;
-        uint8_t* d = &out[(size_t(y) * cw + x) * 4];
-        d[0] = d[1] = d[2] = v;
-      }
     for (size_t i = 0; i < out.size(); i += 4) { out[i] = uint8_t(out[i] * k >> 8); out[i + 1] = uint8_t(out[i + 1] * k >> 8); out[i + 2] = uint8_t(out[i + 2] * k >> 8); }
     gfx()->present_image(out.data(), uint32_t(cw), uint32_t(ch));
     platform_pump();
     std::this_thread::sleep_for(std::chrono::milliseconds(8));
   }
+  (void)progress; (void)bar_h; (void)track;
   fprintf(stderr, "[splash] done\n");
   std::fill(base.begin(), base.end(), 0);
   for (size_t i = 3; i < base.size(); i += 4) base[i] = 255;

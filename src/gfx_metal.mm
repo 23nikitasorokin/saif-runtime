@@ -23,6 +23,7 @@
 
 namespace gta {
 std::atomic<uint64_t> g_hud_gpu_us{0}, g_hud_gpu_n{0};
+std::atomic<uint64_t> g_ffs_cnt[8] = {}, g_blend_cnt{0};
 
 static const char* kShaderSrc = R"MSL(
 #include <metal_stdlib>
@@ -1598,6 +1599,11 @@ struct MetalGfx : Gfx {
       EncCache& C = ec;
       apply_state(e, st, l.transformed);
       if (st.ps) { SProg* pp = get_prog(st.ps); if (!pp) { skipped_shader++; return; } pkey = spso_key(st, 0, st.ps, 0, nullptr); want_pso = get_spso(st, pkey, nullptr, pp, nullptr, nullptr); pkey |= 1ull << 63; }
+      else {
+        extern std::atomic<uint64_t> g_ffs_cnt[8], g_blend_cnt;
+        g_ffs_cnt[(pkey >> 59) & 7].fetch_add(1, std::memory_order_relaxed);
+        if (st.rs[27]) g_blend_cnt.fetch_add(1, std::memory_order_relaxed);
+      }
       if (pkey != C.pso_key || !C.pso) { C.pso = want_pso ? want_pso : get_pso(st, has); C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
       if (!C.have_vu || memcmp(&vu, &C.vu, sizeof vu)) { C.vu = vu; C.have_vu = true; [e setVertexBytes:&vu length:sizeof vu atIndex:1]; }
       if (vbuf == C.vbuf) [e setVertexBufferOffset:voff atIndex:0];
@@ -1649,15 +1655,20 @@ struct MetalGfx : Gfx {
             [e setFragmentTexture:splash_cover_tex atIndex:0];
             [e setFragmentSamplerState:blit_smp atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            // Smooth steady left-to-right filling bar (~6 s ease to 92%) while waiting for SA-MP to finish connecting.
+            // Strictly linear progress bar (0% -> 95% over 10 s) with a dim full-width track behind it.
             static auto bar_t0 = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - bar_t0).count();
-            double u = std::clamp(elapsed / 6.0, 0.0, 1.0);
-            float fill = float(0.92 * (u * (2.0 - u)));
+            float fill = float(std::min(0.95, elapsed / 10.0));
             float bh = std::max(5.0f, float(dh) / 160.0f) / float(dh);
-            float bar_rect[4] = {0.0f, 1.0f - bh, std::max(0.02f, fill), bh};
-            [e setVertexBytes:bar_rect length:sizeof bar_rect atIndex:0];
+            float track_rect[4] = {0.0f, 1.0f - bh, 1.0f, bh};
+            [e setVertexBytes:track_rect length:sizeof track_rect atIndex:0];
+            [e setFragmentTexture:color atIndex:0];
+            static const float zero_uv[4] = {0, 0, 0, 0};
+            [e setVertexBytes:zero_uv length:sizeof zero_uv atIndex:1];
             [e setFragmentTexture:white atIndex:0];
+            float bar_rect[4] = {0.0f, 1.0f - bh, std::max(0.01f, fill), bh};
+            [e setVertexBytes:bar_rect length:sizeof bar_rect atIndex:0];
+            [e setVertexBytes:full_uv length:sizeof full_uv atIndex:1];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [e endEncoding];
             [cb presentDrawable:dr];
@@ -1745,10 +1756,16 @@ struct MetalGfx : Gfx {
             tel_last_cpu = cpu;
           }
           uint64_t d_now = drawn, s_now = skipped_rt + skipped_shader + skipped_other;
-          fprintf(stderr, "[telemetry] fps=%.1f frames=%zu p50=%.2fms p95=%.2fms p99=%.2fms cpu=%.2fms gpu=%.2fms draws=%llu skipped=%llu\n",
+          extern std::atomic<uint64_t> g_ffs_cnt[8], g_blend_cnt;
+          uint64_t vc[8]; for (int i = 0; i < 8; i++) vc[i] = g_ffs_cnt[i].exchange(0, std::memory_order_relaxed);
+          uint64_t bc = g_blend_cnt.exchange(0, std::memory_order_relaxed);
+          fprintf(stderr, "[telemetry] fps=%.1f frames=%zu p50=%.2fms p95=%.2fms p99=%.2fms cpu=%.2fms gpu=%.2fms draws=%llu skipped=%llu blend=%llu ffs=[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]\n",
                   double(tel_samples.size()) / tel_dt, tel_samples.size(),
                   pct(0.50), pct(0.95), pct(0.99), cpu_ms, tel_last_gpu,
-                  (unsigned long long)(d_now - tel_drawn_prev), (unsigned long long)(s_now - tel_skip_prev));
+                  (unsigned long long)(d_now - tel_drawn_prev), (unsigned long long)(s_now - tel_skip_prev),
+                  (unsigned long long)bc,
+                  (unsigned long long)vc[0], (unsigned long long)vc[1], (unsigned long long)vc[2], (unsigned long long)vc[3],
+                  (unsigned long long)vc[4], (unsigned long long)vc[5], (unsigned long long)vc[6], (unsigned long long)vc[7]);
           tel_drawn_prev = d_now; tel_skip_prev = s_now;
           tel_samples.clear();
           last_tel = now;

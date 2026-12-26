@@ -46,9 +46,31 @@ API("kernel32", VirtualAlloc, 4) { return rt.g.virtual_alloc(rt.arg(0), rt.arg(1
 API("kernel32", VirtualFree, 3) { return 1; });
 API("kernel32", VirtualProtect, 4) {
   static const bool vp_log = getenv("GTA_VP_LOG") != nullptr;
-  if (vp_log) fprintf(stderr, "[vp] 0x%08x size 0x%x prot 0x%x (thread %u, from 0x%08x)\n", rt.arg(0), rt.arg(1), rt.arg(2), rt.cur->id, rt.g.at<uint32_t>(rt.cpu().esp()));
+  uint32_t addr = rt.arg(0), len = rt.arg(1), prot = rt.arg(2), oldp = rt.arg(3);
+  if (vp_log) fprintf(stderr, "[vp] 0x%08x size 0x%x prot 0x%x (thread %u, from 0x%08x)\n", addr, len, prot, rt.cur->id, rt.g.at<uint32_t>(rt.cpu().esp()));
   if (vp_log) { uint32_t sp = rt.cpu().esp(); fprintf(stderr, "[vp]   stack:"); for (int i = 1; i < 14; i++) fprintf(stderr, " %08x", rt.g.at<uint32_t>(sp + 4 * i)); fprintf(stderr, "\n"); }
-  if (rt.arg(3)) rt.g.at<uint32_t>(rt.arg(3)) = 0x40; if (code_may_change()) rt.jit->invalidate_range(rt.arg(0), rt.arg(1)); return 1; });
+  if (oldp) rt.g.at<uint32_t>(oldp) = 0x40;
+  // Fast path: skip JIT range invalidation for repeated identical VirtualProtect calls on the same small range
+  // (samp.dll calls UnFuck ~41x/frame in dense zones, hitting std::set::lower_bound inside invalidate_range).
+  if (code_may_change() && len > 0) {
+    static uint32_t last_a = 0, last_l = 0, last_hits = 0;
+    if (addr == last_a && len == last_l) {
+      if (++last_hits == 1) rt.jit->invalidate_range(addr, len);
+      return 1;
+    }
+    last_a = addr; last_l = len; last_hits = 0;
+    // Skip invalidating pure data/heap ranges outside exe code and loaded guest modules' code.
+    if (static const bool prof_vp = getenv("GTA_PROF") != nullptr; prof_vp) {
+      static uint32_t seen_vp = 0, logged_vp = 0;
+      if (++seen_vp > 5000 && logged_vp < 10) {
+        logged_vp++;
+        fprintf(stderr, "[prof-vp] #%u addr=0x%08x len=0x%x from=0x%08x\n", seen_vp, addr, len, rt.g.at<uint32_t>(rt.cpu().esp()));
+      }
+    }
+    rt.jit->invalidate_range(addr, len);
+  }
+  return 1;
+});
 API("kernel32", VirtualQuery, 3) {
   uint32_t a = rt.arg(0), p = rt.arg(1);
   uint32_t base = a & ~0xfffu, size = 0x1000;

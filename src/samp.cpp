@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,8 @@ namespace gta {
 std::string& guest_cmdline() { static std::string s = "\"C:\\GTA\\gta_sa.exe\""; return s; }
 
 bool samp_enabled() { return getenv("GTA_SAMP") != nullptr; }
+static std::atomic<bool> g_samp_can_open_chat{false};
+bool samp_can_open_chat() { return g_samp_can_open_chat.load(std::memory_order_relaxed); }
 
 static bool dir_has_client(const std::string& d) { struct stat st; return stat((d + "/samp.dll").c_str(), &st) == 0; }
 
@@ -307,6 +310,20 @@ void samp_tick(Runtime& rt) {
     }
   }
   if (!on) return;
+  // Track SA-MP R5 UI state so physical T opens chat on any macOS keyboard layout (EN/RU/UK) without interfering when chat/dialog/menu is open.
+  if (on) {
+    auto safe_u32 = [&](uint32_t a) { return (a > 0x10000 && a < 0x70000000) ? rt.g.at<uint32_t>(a) : 0u; };
+    uint32_t ng = safe_u32(0x3026eb94);
+    uint32_t inp = safe_u32(0x3026eb84);
+    uint32_t dlg = safe_u32(0x3026eb50);
+    uint32_t scr = safe_u32(0x3026eb4c);
+    bool menu_open = rt.g.at<uint8_t>(0xba67a4) != 0;
+    bool chat_open = inp && safe_u32(inp + 0x14e0) != 0;
+    bool dialog_open = dlg && safe_u32(dlg + 0x28) != 0;
+    bool score_open = scr && safe_u32(scr) != 0;
+    bool playing = ng && !menu_open && !chat_open && !dialog_open && !score_open && rt.g.at<uint32_t>(kGameState) == 9;
+    g_samp_can_open_chat.store(playing, std::memory_order_relaxed);
+  }
   static uint32_t last = 0xffffffff;
   static uint64_t playing_since = 0;
   uint32_t st = rt.g.at<uint32_t>(kGameState);

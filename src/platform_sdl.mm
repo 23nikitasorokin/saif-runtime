@@ -130,6 +130,7 @@ static void agent_ui_create() {
   agent_ui_refresh();
 }
 
+static uint64_t g_swallow_chat_t_ms = 0;
 static NSTextField* g_fps_label = nil;
 static bool g_fps_visible = true;
 static NSString* current_input_layout_short() {
@@ -210,7 +211,7 @@ void platform_draw_splash_label(uint8_t* rgba, int w, int h, const char* text) {
   @autoreleasepool {
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(rgba, (size_t)w, (size_t)h, 8, (size_t)w * 4, cs,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                                             uint32_t(kCGImageAlphaPremultipliedLast) | uint32_t(kCGBitmapByteOrder32Big));
     CGColorSpaceRelease(cs);
     if (!ctx) return;
     CGFloat fontSize = std::max<CGFloat>(16.0, h * 0.024);
@@ -261,6 +262,9 @@ void platform_set_window_size(uint32_t w, uint32_t h, bool) {
     SDL_SetWindowRelativeMouseMode(g_window, true);
     SDL_StartTextInput(g_window);
     if (devserver_enabled()) agent_ui_create();
+    if (NSWindow* cw = (NSWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr)) {
+      cw.backgroundColor = [NSColor blackColor];
+    }
     fps_ui_create();
   }
   // The game always opens as a window that fills the usable area of the display (any resolution, the desktop's own included);
@@ -441,6 +445,12 @@ void platform_pump() {
         int sc = e.key.scancode;
         if (down && !e.key.repeat && sc == SDL_SCANCODE_L && (e.key.mod & SDL_KMOD_GUI) && devserver_enabled()) { set_agent_lock(true); break; }
         if (down && !e.key.repeat && sc == SDL_SCANCODE_F && (e.key.mod & SDL_KMOD_GUI)) { fps_ui_toggle(); break; }
+        // Physical T opens SA-MP chat on any macOS keyboard layout (EN/RU/UK); swallow the matching TEXT_INPUT event so 'е' isn't typed into the new chat line.
+        if (down && !e.key.repeat && sc == SDL_SCANCODE_T && !(e.key.mod & (SDL_KMOD_GUI | SDL_KMOD_CTRL | SDL_KMOD_ALT)) && samp_can_open_chat()) {
+          g_swallow_chat_t_ms = SDL_GetTicks() + 120;
+          win_post_message(0x102 /*WM_CHAR*/, 't', 0x00140001);
+          break;
+        }
         if (down && !e.key.repeat && sc == SDL_SCANCODE_RETURN && (e.key.mod & SDL_KMOD_ALT)) {  // Alt+Enter: toggle fullscreen
           g_fullscreen = !g_fullscreen;
           SDL_SetWindowFullscreen(g_window, g_fullscreen);
@@ -460,6 +470,7 @@ void platform_pump() {
         break;
       }
       case SDL_EVENT_TEXT_INPUT:
+        if (SDL_GetTicks() < g_swallow_chat_t_ms) break;
         platform_inject_text(e.text.text);
         break;
       case SDL_EVENT_MOUSE_MOTION:

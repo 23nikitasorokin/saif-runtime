@@ -550,9 +550,23 @@ API("kernel32", SuspendThread, 1) { Thread* t = thread_of(rt, rt.arg(0)); if (!t
 API("kernel32", SetThreadPriority, 2) { return 1; });
 API("kernel32", GetThreadPriority, 1) { return 0; });
 API("kernel32", TerminateThread, 2) { Thread* t = thread_of(rt, rt.arg(0)); if (t) t->state = Thread::Done; return 1; });
+// 1-entry cache for the read-only AUDIO/STREAMS/* radio file that GTA:SA opens/closes every frame (~60ms/5s).
+static std::string g_cached_ro_path;
+static int g_cached_ro_fd = -1;
+static bool is_ro_stream(const std::string& path) {
+  return path.find("/AUDIO/STREAMS/") != std::string::npos || path.find("/audio/streams/") != std::string::npos;
+}
+
 API("kernel32", CloseHandle, 1) {
   KObj* o = w32().get(rt.arg(0));
-  if (o && o->fd >= 0) close(o->fd);
+  if (o && o->fd >= 0) {
+    if (o->type == KObj::File && g_cached_ro_fd < 0 && is_ro_stream(o->path)) {
+      g_cached_ro_path = o->path;
+      g_cached_ro_fd = o->fd;
+    } else {
+      close(o->fd);
+    }
+  }
   w32().handles.erase(rt.arg(0)); return 1;
 });
 
@@ -574,19 +588,19 @@ API("kernel32", CreateFileA, 7) {
   int flags = write ? O_RDWR : O_RDONLY;
   if (disp == 2 || disp == 5) flags |= O_TRUNC;
   if (disp == 1 || disp == 2 || disp == 4) flags |= O_CREAT;
+  if (!write && disp == 3 && g_cached_ro_fd >= 0 && host == g_cached_ro_path) {
+    int fd = g_cached_ro_fd;
+    g_cached_ro_fd = -1;
+    lseek(fd, 0, SEEK_SET);
+    KObj o; o.type = KObj::File; o.fd = fd; o.path = host;
+    return w32().new_handle(o);
+  }
   int fd = open(host.c_str(), flags, 0644);
   if (fd < 0 && write) fd = open(host.c_str(), (flags & ~O_RDWR) | O_RDONLY, 0644);
   if (fd < 0) { set_err(rt, 5); return INVALID_HANDLE; }
   struct stat st; fstat(fd, &st);
   if (S_ISDIR(st.st_mode)) { close(fd); set_err(rt, 5); return INVALID_HANDLE; }
   if (getenv("GTA_TRACE_FILES")) fprintf(stderr, "[file] open %s -> %s (%s)\n", name.c_str(), host.c_str(), write ? "rw" : "ro");
-  if (static const bool prof_files = getenv("GTA_PROF") != nullptr; prof_files) {
-    static uint32_t seen_opens = 0, logged_opens = 0;
-    if (++seen_opens > 1500 && logged_opens < 12) {
-      logged_opens++;
-      fprintf(stderr, "[prof-file] #%u %s (disp=%u, write=%d) -> %s\n", seen_opens, name.c_str(), disp, write ? 1 : 0, host.c_str());
-    }
-  }
   if (const char* sf = getenv("GTA_STACK_ON_FILE"); sf && name.find(sf) != std::string::npos) {   // dev: guest return addresses on the stack at this open
     uint32_t sp = rt.cpu().esp(); fprintf(stderr, "[file]   stack:");
     for (int i = 0; i < 300; i++) { uint32_t v = rt.g.at<uint32_t>(sp + 4 * i); if (v >= 0x401000 && v < 0x857000) fprintf(stderr, " %x", v); }

@@ -546,7 +546,7 @@ void samp_tick(Runtime& rt) {
           if (dd > 5.0f) dd = 5.0f;
           cfg_draw_dist = dd;
         }
-        float fc = env_f("GTA_FARCLIP", 1800.f);
+        float fc = env_f("GTA_FARCLIP", 0.f);   // opt-in only: raising m_fFarClip (0xb7c4f0) to 1800 causes building Z-fighting/flicker
         if (fc > 0.f) {
           if (fc < 300.f) fc = 300.f;
           if (fc > 4000.f) fc = 4000.f;

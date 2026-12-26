@@ -50,22 +50,26 @@ API("kernel32", VirtualProtect, 4) {
   if (vp_log) fprintf(stderr, "[vp] 0x%08x size 0x%x prot 0x%x (thread %u, from 0x%08x)\n", addr, len, prot, rt.cur->id, rt.g.at<uint32_t>(rt.cpu().esp()));
   if (vp_log) { uint32_t sp = rt.cpu().esp(); fprintf(stderr, "[vp]   stack:"); for (int i = 1; i < 14; i++) fprintf(stderr, " %08x", rt.g.at<uint32_t>(sp + 4 * i)); fprintf(stderr, "\n"); }
   if (oldp) rt.g.at<uint32_t>(oldp) = 0x40;
-  // Fast path: skip JIT range invalidation for repeated identical VirtualProtect calls on the same small range
-  // (samp.dll calls UnFuck ~41x/frame in dense zones, hitting std::set::lower_bound inside invalidate_range).
+  // Fast path: 8-slot cache for repeated VirtualProtect calls on alternating small ranges
+  // (samp.dll cycles 0x53f417/0x53f41f/0x6194a0/0x541df5 ~41x/frame in dense zones).
+  // Compare bytes only when the slot matches; if unchanged, skip invalidate_range() entirely.
   if (code_may_change() && len > 0) {
-    static uint32_t last_a = 0, last_l = 0, last_hits = 0;
-    if (addr == last_a && len == last_l) {
-      if (++last_hits == 1) rt.jit->invalidate_range(addr, len);
-      return 1;
-    }
-    last_a = addr; last_l = len; last_hits = 0;
-    // Skip invalidating pure data/heap ranges outside exe code and loaded guest modules' code.
-    if (static const bool prof_vp = getenv("GTA_PROF") != nullptr; prof_vp) {
-      static uint32_t seen_vp = 0, logged_vp = 0;
-      if (++seen_vp > 5000 && logged_vp < 10) {
-        logged_vp++;
-        fprintf(stderr, "[prof-vp] #%u addr=0x%08x len=0x%x from=0x%08x\n", seen_vp, addr, len, rt.g.at<uint32_t>(rt.cpu().esp()));
+    if (len <= 16) {
+      struct VpSlot { uint32_t addr = 0, len = 0; uint8_t bytes[16] = {}; };
+      static VpSlot slots[8];
+      static uint32_t next_slot = 0;
+      const uint8_t* p = rt.g.ptr(addr);
+      for (auto& s : slots) {
+        if (s.addr == addr && s.len == len) {
+          if (!memcmp(s.bytes, p, len)) return 1;
+          memcpy(s.bytes, p, len);
+          rt.jit->invalidate_range(addr, len);
+          return 1;
+        }
       }
+      VpSlot& ns = slots[next_slot++ & 7];
+      ns.addr = addr; ns.len = len;
+      memcpy(ns.bytes, p, len);
     }
     rt.jit->invalidate_range(addr, len);
   }

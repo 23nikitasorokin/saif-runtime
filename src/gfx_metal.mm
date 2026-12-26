@@ -571,7 +571,7 @@ struct MetalGfx : Gfx {
   uint32_t pend_stencil = 0;
   uint64_t skipped_rt = 0, skipped_shader = 0, skipped_other = 0, drawn = 0, frames = 0;
   uint64_t n_static = 0, n_dyn = 0, n_dyn_verts = 0, n_dyn_up = 0, n_dyn_usage = 0, n_dyn_churn = 0;
-  std::unordered_map<uint32_t, uint64_t> dyn_use;
+  std::vector<uint64_t> dyn_use;
   uint64_t sf[8] = {};
   uint64_t why[8] = {};  // skip reasons: 0 no layout, 1 no vb, 2 zero stride, 3 no index buffer, 4 bad prim type, 5 index out of range, 6 vb too small
 
@@ -1659,7 +1659,11 @@ struct MetalGfx : Gfx {
     if (!vbuf) {
       n_dyn++; if (dc.up_vertices) n_dyn_up++;
       static const bool gfx_stats = getenv("GTA_GFX_STATS") != nullptr;
-      if (gfx_stats && !dc.up_vertices) dyn_use[st.streams[l.pos.stream].vb]++;
+      if (gfx_stats && !dc.up_vertices) {
+        uint32_t dvb = st.streams[l.pos.stream].vb;
+        if (dvb >= dyn_use.size()) dyn_use.resize(size_t(dvb) + 1);
+        dyn_use[dvb]++;
+      }
       // Dynamic path: convert only the vertex range the draw references into the frame ring and draw indexed from rebased indices.
       auto src_index = [&](uint32_t i) -> uint32_t {
         if (!dc.indexed) return uint32_t(int64_t(dc.base_vertex) + i);
@@ -1903,7 +1907,7 @@ struct MetalGfx : Gfx {
           double cpu = ti.user_time.seconds + ti.user_time.microseconds * 1e-6 + ti.system_time.seconds + ti.system_time.microseconds * 1e-6;
           fprintf(stderr, "[metal-cpu] main-thread cpu %.2f ms/frame\n", (cpu - last_cpu) * 1000.0 / 300.0); last_cpu = cpu;
         }
-        { std::vector<std::pair<uint64_t, uint32_t>> v; for (auto& kv : dyn_use) v.push_back({kv.second, kv.first}); std::sort(v.rbegin(), v.rend());
+        { std::vector<std::pair<uint64_t, uint32_t>> v; for (uint32_t i = 0; i < dyn_use.size(); i++) if (dyn_use[i]) v.push_back({dyn_use[i], i}); std::sort(v.rbegin(), v.rend());
           for (size_t i = 0; i < v.size() && i < 5; i++) { D3DObj& o = d3d_obj(v[i].second); fprintf(stderr, "[metal-dynvb] id=%u draws=%llu size=%u usage=0x%x pool=%u fvf=0x%x dyn_locks=%u version=%llu\n", v[i].second, (unsigned long long)v[i].first, o.size, o.usage, o.pool, o.fvf, o.dyn_locks, (unsigned long long)o.version); } }
         fprintf(stderr, "[metal-upd] full=%llu part=%llu cow=%llu\n", (unsigned long long)n_full, (unsigned long long)n_part, (unsigned long long)n_cow);
         fprintf(stderr, "[metal-sf] pre=%llu vbchurn=%llu ibchurn=%llu nv4=%llu rebuilddyn=%llu bounds/ib=%llu nonidx=%llu\n", (unsigned long long)sf[0], (unsigned long long)sf[1], (unsigned long long)sf[2], (unsigned long long)sf[3], (unsigned long long)sf[4], (unsigned long long)sf[5], (unsigned long long)sf[6]);

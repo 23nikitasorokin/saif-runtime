@@ -423,6 +423,38 @@ static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const 
       }
       return;
     }
+    if (l.nrm.type == 255 && l.col.type == 4 && l.uv[0].type == 255 && l.uv[1].type == 255) {
+      const uint8_t* cp = vsrc[l.col.stream] + size_t(first) * vstr[l.col.stream] + l.col.off;
+      const uint32_t cst = vstr[l.col.stream];
+      const uint32x4_t zero = vdupq_n_u32(0);
+      for (uint32_t i = 0; i < count; i++, pp += pst, cp += cst) {
+        uint32_t p0, p1, p2, c0;
+        memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4);
+        memcpy(&c0, cp, 4);
+        uint32_t* w = reinterpret_cast<uint32_t*>(&out[i]);
+        vst1q_u32(w + 0,  ((uint32x4_t){p0, p1, p2, 0x3f800000u}));
+        vst1q_u32(w + 4,  zero);
+        vst1q_u32(w + 8,  ((uint32x4_t){c0, 0,  0,  0}));
+        vst1q_u32(w + 12, zero);
+        vst1q_u32(w + 16, zero);
+      }
+      return;
+    }
+    if (l.nrm.type == 255 && l.col.type == 255 && l.uv[0].type == 255 && l.uv[1].type == 255) {
+      const uint32x4_t zero = vdupq_n_u32(0);
+      const uint32x4_t white_col = ((uint32x4_t){0xffffffffu, 0, 0, 0});
+      for (uint32_t i = 0; i < count; i++, pp += pst) {
+        uint32_t p0, p1, p2;
+        memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4);
+        uint32_t* w = reinterpret_cast<uint32_t*>(&out[i]);
+        vst1q_u32(w + 0,  ((uint32x4_t){p0, p1, p2, 0x3f800000u}));
+        vst1q_u32(w + 4,  zero);
+        vst1q_u32(w + 8,  white_col);
+        vst1q_u32(w + 12, zero);
+        vst1q_u32(w + 16, zero);
+      }
+      return;
+    }
   }
   // Common case (float positions/normals, D3DCOLOR, float UVs): one vertex-major pass that writes every field, no clearing pass.
   if (pos_ok && (l.nrm.type == 255 || nrm_ok) && simple(l.col, true) && simple(l.spec, true) &&
@@ -865,13 +897,13 @@ struct MetalGfx : Gfx {
   }
 
   std::vector<id<MTLBuffer>> overflow_bufs;
-  uint8_t* ring_alloc_fast(size_t n, __unsafe_unretained id<MTLBuffer>* buf, size_t* off) {
+  uint8_t* ring_alloc_fast(size_t n, void** buf_raw, size_t* off) {
     size_t a = (pool_used + 255) & ~size_t(255);
-    if (a + n <= kPool) { pool_used = a + n; *off = a; *buf = pool[pool_cur]; return (uint8_t*)pool[pool_cur].contents + a; }
+    if (a + n <= kPool) { pool_used = a + n; *off = a; *buf_raw = (__bridge void*)pool[pool_cur]; return (uint8_t*)pool[pool_cur].contents + a; }
     *off = 0;
     id<MTLBuffer> nb = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
     overflow_bufs.push_back(nb);
-    *buf = nb;
+    *buf_raw = (__bridge void*)nb;
     return (uint8_t*)nb.contents;
   }
 
@@ -1725,18 +1757,22 @@ struct MetalGfx : Gfx {
         if (int64_t(hi) > vmax) { skipped_other++; why[5]++; return; }
       }
       uint32_t nvert = hi - lo + 1; n_dyn_verts += nvert;
-      HVtx* outv = (HVtx*)ring_alloc_fast(size_t(nvert) * sizeof(HVtx), &vbuf, &voff);
+      void* vbuf_raw = nullptr; void* ibuf_raw = nullptr;
+      HVtx* outv = (HVtx*)ring_alloc_fast(size_t(nvert) * sizeof(HVtx), &vbuf_raw, &voff);
+      vbuf = (__bridge id<MTLBuffer>)vbuf_raw;
       convert_vertices(l, vsrc, vstr, lo, nvert, outv);
       if (dc.indexed && !fan) {   // indices are copied untouched; the base vertex shifts them onto the converted range
         indexed_draw = true;
         const uint8_t* isrc = dc.up_indices ? dc.up_indices : (const uint8_t*)rt.g.ptr(ib->data) + size_t(dc.start_index) * (ib32 ? 4 : 2);
         size_t bytes = size_t(icount) * (ib32 ? 4 : 2);
-        memcpy(ring_alloc_fast(bytes, &ibuf, &ioff), isrc, bytes);
+        memcpy(ring_alloc_fast(bytes, &ibuf_raw, &ioff), isrc, bytes);
+        ibuf = (__bridge id<MTLBuffer>)ibuf_raw;
         base_vtx = int32_t(int64_t(dc.base_vertex) - int64_t(lo));
       } else if (fan) {
         indexed_draw = true;
         bool wide = nvert > 65535;
-        uint8_t* ip = ring_alloc_fast(size_t(n) * 3 * (wide ? 4 : 2), &ibuf, &ioff);
+        uint8_t* ip = ring_alloc_fast(size_t(n) * 3 * (wide ? 4 : 2), &ibuf_raw, &ioff);
+        ibuf = (__bridge id<MTLBuffer>)ibuf_raw;
         auto put = [&](uint32_t i, uint32_t v) { if (wide) ((uint32_t*)ip)[i] = v; else ((uint16_t*)ip)[i] = uint16_t(v); };
         for (uint32_t i = 0; i < n; i++) { put(i * 3, dc.indexed ? src_index(0) - lo : 0); put(i * 3 + 1, dc.indexed ? src_index(i + 1) - lo : i + 1); put(i * 3 + 2, dc.indexed ? src_index(i + 2) - lo : i + 2); }
         draw_count = n * 3; idx32 = wide;

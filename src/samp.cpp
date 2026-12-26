@@ -158,15 +158,15 @@ void samp_after_window_created(Runtime& rt) {
   if (!samp_enabled()) return;
   uint8_t& b = rt.g.at<uint8_t>(kInitImageList);
   if (b == 0xc3) { b = 0xb8; rt.jit->invalidate(); }
-  // Raise CPools::ms_pEventPool (0xb744ac) from vanilla 200 to 2000 before CPools::Initialise runs.
-  // Crowded SA-MP servers (60+ animated actors/players) exhaust 200 event slots and crash at 0x4b5d83 (NULL+0x2c).
+  // Raise CPools::ms_pEventPool (0xb744ac) from vanilla 200 to 4000 before CPools::Initialise runs.
+  // Crowded SA-MP servers (60+ animated actors + chained vehicle explosions) exhaust 200 event slots and crash.
   uint8_t* ep = rt.g.ptr(0x551176);
   static const uint8_t kEvPoolOrig[5] = {0x68, 0xc8, 0x00, 0x00, 0x00};
   if (!memcmp(ep, kEvPoolOrig, 5)) {
-    uint32_t new_cap = 2000;
+    uint32_t new_cap = 4000;
     memcpy(ep + 1, &new_cap, 4);
     rt.jit->invalidate();
-    fprintf(stderr, "[samp] raised CEventPool capacity 200 -> 2000 (0x551176)\n");
+    fprintf(stderr, "[samp] raised CEventPool capacity 200 -> 4000 (0x551176)\n");
   }
 }
 
@@ -397,6 +397,45 @@ void samp_tick(Runtime& rt) {
         ev_jz[1] = 0x22;
         rt.jit->invalidate();
         fprintf(stderr, "[samp] guarded CEvent::Clone NULL deref (0x4b5d72: jz 0x4b5d96)\n");
+      }
+    }
+    // Guard CEvent::Clone tail copy helper (0x420ed8) and CEventGroup::Add (0x4ab55e) against NULL Clone() return.
+    {
+      static bool ev_copy_done = false;
+      uint8_t* s1 = rt.g.ptr(0x420ed8);
+      static const uint8_t kS1Orig[8] = {0x66, 0x8b, 0x4e, 0x0e, 0x66, 0x89, 0x48, 0x0e};
+      uint8_t* s2 = rt.g.ptr(0x4ab55e);
+      static const uint8_t kS2Orig[6] = {0x8b, 0xf0, 0x8a, 0x44, 0x24, 0x18};
+      if (!ev_copy_done && !memcmp(s1, kS1Orig, 8) && !memcmp(s2, kS2Orig, 6)) {
+        uint32_t stub = rt.g.virtual_alloc(0, 0x1000);
+        uint8_t* p = rt.g.ptr(stub);
+        size_t n = 0;
+        auto emit = [&](std::initializer_list<uint8_t> b) { for (uint8_t v : b) p[n++] = v; };
+        auto rel32 = [&](uint32_t target) {
+          int32_t d = int32_t(target - (stub + uint32_t(n) + 4));
+          memcpy(p + n, &d, 4); n += 4;
+        };
+        // Stub 1 (0x420ed8): if (!eax) jmp 0x420eee (pop esi; ret)
+        uint32_t st1 = stub + uint32_t(n);
+        emit({0x85, 0xc0});                           // test eax, eax
+        emit({0x0f, 0x84}); rel32(0x420eee);          // jz 0x420eee
+        emit({0x66, 0x8b, 0x4e, 0x0e, 0x66, 0x89, 0x48, 0x0e});
+        emit({0xe9}); rel32(0x420ee0);
+        // Stub 2 (0x4ab55e): if (!eax) jmp 0x4ab589 (return NULL epilogue)
+        uint32_t st2 = stub + uint32_t(n);
+        emit({0x85, 0xc0});                           // test eax, eax
+        emit({0x0f, 0x84}); rel32(0x4ab589);          // jz 0x4ab589
+        emit({0x8b, 0xf0, 0x8a, 0x44, 0x24, 0x18});
+        emit({0xe9}); rel32(0x4ab564);
+        // Patch 0x420ed8
+        s1[0] = 0xe9; int32_t r1 = int32_t(st1 - (0x420ed8 + 5)); memcpy(s1 + 1, &r1, 4);
+        s1[5] = 0x90; s1[6] = 0x90; s1[7] = 0x90;
+        // Patch 0x4ab55e
+        s2[0] = 0xe9; int32_t r2 = int32_t(st2 - (0x4ab55e + 5)); memcpy(s2 + 1, &r2, 4);
+        s2[5] = 0x90;
+        rt.jit->invalidate();
+        ev_copy_done = true;
+        fprintf(stderr, "[samp] guarded CEvent::Clone copy (0x420ed8) and CEventGroup::Add (0x4ab55e)\n");
       }
     }
     // remote/dummy peds in SA-MP can reach 0x4e7529 with m_pIntelligence == 0, which crashed at 0x6819d2 (NULL + 0x4).

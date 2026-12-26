@@ -46,33 +46,10 @@ API("kernel32", VirtualAlloc, 4) { return rt.g.virtual_alloc(rt.arg(0), rt.arg(1
 API("kernel32", VirtualFree, 3) { return 1; });
 API("kernel32", VirtualProtect, 4) {
   static const bool vp_log = getenv("GTA_VP_LOG") != nullptr;
-  uint32_t addr = rt.arg(0), len = rt.arg(1), prot = rt.arg(2), oldp = rt.arg(3);
-  if (vp_log) fprintf(stderr, "[vp] 0x%08x size 0x%x prot 0x%x (thread %u, from 0x%08x)\n", addr, len, prot, rt.cur->id, rt.g.at<uint32_t>(rt.cpu().esp()));
+  if (vp_log) fprintf(stderr, "[vp] 0x%08x size 0x%x prot 0x%x (thread %u, from 0x%08x)\n", rt.arg(0), rt.arg(1), rt.arg(2), rt.cur->id, rt.g.at<uint32_t>(rt.cpu().esp()));
   if (vp_log) { uint32_t sp = rt.cpu().esp(); fprintf(stderr, "[vp]   stack:"); for (int i = 1; i < 14; i++) fprintf(stderr, " %08x", rt.g.at<uint32_t>(sp + 4 * i)); fprintf(stderr, "\n"); }
-  if (oldp) rt.g.at<uint32_t>(oldp) = 0x40;
-  // Fast path: 8-slot cache for repeated VirtualProtect calls on alternating small ranges
-  // (samp.dll cycles 0x53f417/0x53f41f/0x6194a0/0x541df5 ~41x/frame in dense zones).
-  // Compare bytes only when the slot matches; if unchanged, skip invalidate_range() entirely.
-  if (code_may_change() && len > 0) {
-    if (len <= 16) {
-      struct VpSlot { uint32_t addr = 0, len = 0; uint8_t bytes[16] = {}; };
-      static VpSlot slots[8];
-      static uint32_t next_slot = 0;
-      const uint8_t* p = rt.g.ptr(addr);
-      for (auto& s : slots) {
-        if (s.addr == addr && s.len == len) {
-          if (!memcmp(s.bytes, p, len)) return 1;
-          memcpy(s.bytes, p, len);
-          rt.jit->invalidate_range(addr, len);
-          return 1;
-        }
-      }
-      VpSlot& ns = slots[next_slot++ & 7];
-      ns.addr = addr; ns.len = len;
-      memcpy(ns.bytes, p, len);
-    }
-    rt.jit->invalidate_range(addr, len);
-  }
+  if (rt.arg(3)) rt.g.at<uint32_t>(rt.arg(3)) = 0x40;
+  if (code_may_change()) rt.jit->invalidate_range(rt.arg(0), rt.arg(1));
   return 1;
 });
 API("kernel32", VirtualQuery, 3) {

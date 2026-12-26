@@ -952,6 +952,31 @@ struct Tr {
         if (e != G(dr.g)) a.mov_r(G(dr.g), e);
         return true;
       }
+      case X86_INS_PUSHAL: {
+        // 32-bit PUSHAD (0x60): save original ESP, decrement ESP by 32, store EDI..EAX at [ESP+0..28].
+        if (in->size != 1 || in->bytes[0] != 0x60) return false;
+        a.mov_r(10, G(ESP_G));                    // w10 = original ESP (zero-extended)
+        a.sub_imm(G(ESP_G), G(ESP_G), 32);        // w23 = new ESP (zero-extended)
+        a.mov_r(11, G(ESP_G));                    // x11 = zero-extended new ESP
+        a.add_r(11, XB, 11, false, 0, 0, true);   // x11 = host ptr to [new ESP]
+        a.stp_w(G(7), G(6), 11, 0);               // [esp+0]=EDI,  [esp+4]=ESI
+        a.stp_w(G(5), 10,   11, 8);               // [esp+8]=EBP,  [esp+12]=orig ESP
+        a.stp_w(G(3), G(2), 11, 16);              // [esp+16]=EBX, [esp+20]=EDX
+        a.stp_w(G(1), G(0), 11, 24);              // [esp+24]=ECX, [esp+28]=EAX
+        return true;
+      }
+      case X86_INS_POPAL: {
+        // 32-bit POPAD (0x61): load EDI..EAX from [ESP+0..28] (skip saved ESP at +12), then ESP += 32.
+        if (in->size != 1 || in->bytes[0] != 0x61) return false;
+        a.mov_r(11, G(ESP_G));                    // x11 = zero-extended ESP
+        a.add_r(11, XB, 11, false, 0, 0, true);   // x11 = host ptr to [ESP]
+        a.ldp_w(G(7), G(6), 11, 0);               // EDI=[esp+0],  ESI=[esp+4]
+        a.ldr_w_i(G(5), 11, 8);                   // EBP=[esp+8] (skip saved ESP at +12)
+        a.ldp_w(G(3), G(2), 11, 16);              // EBX=[esp+16], EDX=[esp+20]
+        a.ldp_w(G(1), G(0), 11, 24);              // ECX=[esp+24], EAX=[esp+28]
+        a.add_imm(G(ESP_G), G(ESP_G), 32);
+        return true;
+      }
       case X86_INS_PUSH: {
         if (nops != 1 || !supported_op(o[0]) || o[0].size != 4) return false;
         if (o[0].type == X86_OP_REG && reginfo(o[0].reg).g == ESP_G) { a.mov_r(10, G(ESP_G)); a.sub_imm(G(ESP_G), G(ESP_G), 4); a.str_w(10, XB, G(ESP_G)); return true; }

@@ -173,6 +173,42 @@ static bool uses_tex(uint op, uint a0, uint a1, uint a2) {
 template<int Stages, bool AlphaTest>
 inline float4 shade_fixed_function(VOut in, constant FU& u, array<texture2d<float>, 4> tex, array<sampler, 4> smp) {
   float4 cur = in.color, temp = float4(0);
+  if (Stages == 1) {
+    uint4 c = u.st[0], a = u.st[1], r = u.st[2];
+    if (c.x != 1) {
+      bool dc = (c.x == 2 && c.z <= 1) || (c.x == 3 && c.w <= 1);
+      bool da = a.x == 1 || (a.x == 2 && a.z <= 1) || (a.x == 3 && a.w <= 1);
+      bool tc = (c.x == 2 && c.z == 2) || (c.x == 3 && c.w == 2);
+      bool ta = (a.x == 2 && a.z == 2) || (a.x == 3 && a.w == 2);
+      bool mc = c.x == 4 && ((c.z == 2 && c.w <= 1) || (c.w == 2 && c.z <= 1));
+      bool ma = a.x == 4 && ((a.z == 2 && a.w <= 1) || (a.w == 2 && a.z <= 1));
+      if (r.x != 5 && (dc || tc || mc) && (da || ta || ma)) {
+        bool need_t = tc || ta || mc || ma;
+        if (!need_t || r.y != 0) {
+          float4 tv = float4(1.0);
+          if (need_t) {
+            float q = in.uv0.w == 0.0 ? 1.0 : in.uv0.w;
+            tv = tex[0].sample(smp[0], in.uv0.xy / q);
+          }
+          cur.rgb = saturate(tc ? tv.rgb : mc ? (cur.rgb * tv.rgb) : cur.rgb);
+          if (a.x != 1) cur.a = saturate(ta ? tv.a : ma ? (cur.a * tv.a) : cur.a);
+        }
+        float3 rgb = cur.rgb;
+        if (u.params.w > 0.0) rgb += in.spec.rgb;
+        if (u.params.z > 0.0) rgb = mix(u.fogcolor.rgb, rgb, in.fog);
+        float4 outc = float4(saturate(rgb), cur.a);
+        if (AlphaTest) {
+          uint fn = uint(u.params.y);
+          if (fn != 8 && fn != 0) {
+            float ref = u.params.x; float al = outc.a;
+            bool pass = fn == 1 ? false : fn == 2 ? al < ref : fn == 3 ? al == ref : fn == 4 ? al <= ref : fn == 5 ? al > ref : fn == 6 ? al != ref : al >= ref;
+            if (!pass) discard_fragment();
+          }
+        }
+        return outc;
+      }
+    }
+  }
   for (int s = 0; s < Stages; s++) {
     uint4 c = u.st[s * 3], a = u.st[s * 3 + 1], r = u.st[s * 3 + 2];
     if (c.x == 1) break;

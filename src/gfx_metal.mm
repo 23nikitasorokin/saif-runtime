@@ -164,19 +164,19 @@ static bool uses_tex(uint op, uint a0, uint a1, uint a2) {
   return u1 || u2;
 }
 
-template<bool AlphaTest>
+template<int Stages, bool AlphaTest>
 inline float4 shade_fixed_function(VOut in, constant FU& u, array<texture2d<float>, 4> tex, array<sampler, 4> smp) {
   float4 cur = in.color, temp = float4(0);
-  float4 uvs[4] = {in.uv0, in.uv1, in.uv2, in.uv3};
-  for (int s = 0; s < 4; s++) {
+  for (int s = 0; s < Stages; s++) {
     uint4 c = u.st[s * 3], a = u.st[s * 3 + 1], r = u.st[s * 3 + 2];
     if (c.x == 1) break;
     bool cuse = uses_tex(c.x, c.y, c.z, c.w), ause = a.x != 1 && uses_tex(a.x, a.y, a.z, a.w);
     if (r.y == 0 && (cuse || ause)) break;
     float4 tv = float4(1);
     if (r.y != 0) {
-      float q = uvs[s].w == 0.0 ? 1.0 : uvs[s].w;
-      float2 uv = uvs[s].xy / q;
+      float4 uvs = s == 0 ? in.uv0 : s == 1 ? in.uv1 : s == 2 ? in.uv2 : in.uv3;
+      float q = uvs.w == 0.0 ? 1.0 : uvs.w;
+      float2 uv = uvs.xy / q;
       tv = s == 0 ? tex[0].sample(smp[0], uv) : s == 1 ? tex[1].sample(smp[1], uv) : s == 2 ? tex[2].sample(smp[2], uv) : tex[3].sample(smp[3], uv);
     }
     float4 co = tex_op(c.x, argv(c.y, cur, tv, in.color, in.spec, u.tfactor, temp), argv(c.z, cur, tv, in.color, in.spec, u.tfactor, temp), argv(c.w, cur, tv, in.color, in.spec, u.tfactor, temp), tv, in.color, cur, u.tfactor);
@@ -194,21 +194,60 @@ inline float4 shade_fixed_function(VOut in, constant FU& u, array<texture2d<floa
   if (u.params.w > 0.0) rgb += in.spec.rgb;
   if (u.params.z > 0.0) rgb = mix(u.fogcolor.rgb, rgb, in.fog);
   float4 outc = float4(saturate(rgb), cur.a);
-  uint fn = uint(u.params.y);
-  if (AlphaTest && fn != 8 && fn != 0) {
-    float ref = u.params.x; float al = outc.a;
-    bool pass = fn == 1 ? false : fn == 2 ? al < ref : fn == 3 ? al == ref : fn == 4 ? al <= ref : fn == 5 ? al > ref : fn == 6 ? al != ref : al >= ref;
-    if (!pass) discard_fragment();
+  if (AlphaTest) {
+    uint fn = uint(u.params.y);
+    if (fn != 8 && fn != 0) {
+      float ref = u.params.x; float al = outc.a;
+      bool pass = fn == 1 ? false : fn == 2 ? al < ref : fn == 3 ? al == ref : fn == 4 ? al <= ref : fn == 5 ? al > ref : fn == 6 ? al != ref : al >= ref;
+      if (!pass) discard_fragment();
+    }
+  }
+  return outc;
+}
+
+template<bool AlphaTest>
+inline float4 shade_1s_mod(VOut in, constant FU& u, array<texture2d<float>, 4> tex, array<sampler, 4> smp) {
+  float q = in.uv0.w == 0.0 ? 1.0 : in.uv0.w;
+  float4 tv = tex[0].sample(smp[0], in.uv0.xy / q);
+  float4 cur = saturate(tv * in.color);
+  float3 rgb = cur.rgb;
+  if (u.params.w > 0.0) rgb += in.spec.rgb;
+  if (u.params.z > 0.0) rgb = mix(u.fogcolor.rgb, rgb, in.fog);
+  float4 outc = float4(saturate(rgb), cur.a);
+  if (AlphaTest) {
+    uint fn = uint(u.params.y);
+    if (fn != 8 && fn != 0) {
+      float ref = u.params.x; float al = outc.a;
+      bool pass = fn == 1 ? false : fn == 2 ? al < ref : fn == 3 ? al == ref : fn == 4 ? al <= ref : fn == 5 ? al > ref : fn == 6 ? al != ref : al >= ref;
+      if (!pass) discard_fragment();
+    }
   }
   return outc;
 }
 
 fragment float4 ffs(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
-  return shade_fixed_function<true>(in, u, tex, smp);
+  return shade_fixed_function<4, true>(in, u, tex, smp);
 }
-
 fragment float4 ffs_no_alpha_test(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
-  return shade_fixed_function<false>(in, u, tex, smp);
+  return shade_fixed_function<4, false>(in, u, tex, smp);
+}
+fragment float4 ffs_2s_at(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
+  return shade_fixed_function<2, true>(in, u, tex, smp);
+}
+fragment float4 ffs_2s_opaque(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
+  return shade_fixed_function<2, false>(in, u, tex, smp);
+}
+fragment float4 ffs_1s_at(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
+  return shade_fixed_function<1, true>(in, u, tex, smp);
+}
+fragment float4 ffs_1s_opaque(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
+  return shade_fixed_function<1, false>(in, u, tex, smp);
+}
+fragment float4 ffs_1s_mod_at(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
+  return shade_1s_mod<true>(in, u, tex, smp);
+}
+fragment float4 ffs_1s_mod_opaque(VOut in [[stage_in]], constant FU& u [[buffer(1)]], array<texture2d<float>, 4> tex [[texture(0)]], array<sampler, 4> smp [[sampler(0)]]) {
+  return shade_1s_mod<false>(in, u, tex, smp);
 }
 
 struct BOut { float4 pos [[position]]; float2 uv; float2 p; };
@@ -816,19 +855,53 @@ struct MetalGfx : Gfx {
     return st.rs[15] && st.rs[25] != 0 && st.rs[25] != 8;
   }
 
-  static uint64_t fixed_function_psokey(const D3DState& st) {
-    return psokey(st) | (uint64_t(uses_fixed_function_alpha_test(st)) << 62);
+  static uint32_t ffs_variant(const D3DState& st, const bool* has_tex) {
+    bool at = uses_fixed_function_alpha_test(st);
+    auto arg_is_tex_or_cur = [](uint32_t a) { return (a & 0x3f) == 0 || (a & 0x3f) == 1 || (a & 0x3f) == 2; };
+    auto stage_active = [&](int s) {
+      const uint32_t* t = st.tss[s];
+      if (t[1] == 1) return false;
+      bool cuse = (t[1] == 2) ? ((t[2] & 7) == 2) : (t[1] == 3) ? ((t[3] & 7) == 2) : ((t[2] & 7) == 2 || (t[3] & 7) == 2);
+      bool ause = (t[4] != 1) && ((t[4] == 2) ? ((t[5] & 7) == 2) : (t[4] == 3) ? ((t[6] & 7) == 2) : ((t[5] & 7) == 2 || (t[6] & 7) == 2));
+      if (!has_tex[s] && (cuse || ause)) return false;
+      return true;
+    };
+    bool s0 = stage_active(0), s1 = s0 && stage_active(1), s2 = s1 && stage_active(2);
+    if (!s1) {
+      const uint32_t* t0 = st.tss[0];
+      if (s0 && has_tex[0] && t0[28] != 5 &&
+          t0[1] == 4 && t0[4] == 4 &&
+          arg_is_tex_or_cur(t0[2]) && arg_is_tex_or_cur(t0[3]) && ((t0[2] & 7) == 2) != ((t0[3] & 7) == 2) &&
+          arg_is_tex_or_cur(t0[5]) && arg_is_tex_or_cur(t0[6]) && ((t0[5] & 7) == 2) != ((t0[6] & 7) == 2)) {
+        return at ? 4u : 5u;   // ffs_1s_mod_at / ffs_1s_mod_opaque
+      }
+      return at ? 2u : 3u;     // ffs_1s_at / ffs_1s_opaque
+    }
+    if (!s2) return at ? 6u : 7u;   // ffs_2s_at / ffs_2s_opaque
+    return at ? 0u : 1u;            // ffs / ffs_no_alpha_test
   }
 
-  id<MTLRenderPipelineState> get_pso(const D3DState& st) {
+  static uint64_t fixed_function_psokey(const D3DState& st, const bool* has_tex) {
+    uint32_t v = ffs_variant(st, has_tex);
+    return psokey(st) | (uint64_t(v) << 59);
+  }
+
+  id<MTLRenderPipelineState> get_pso(const D3DState& st, const bool* has_tex) {
     bool blend = st.rs[27]; uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }
-    uint64_t key = fixed_function_psokey(st);
+    uint32_t v = ffs_variant(st, has_tex);
+    uint64_t key = fixed_function_psokey(st, has_tex);
     auto it = psos.find(key);
     if (it != psos.end()) return it->second;
+    static NSString* const kFragNames[8] = {
+      @"ffs", @"ffs_no_alpha_test",
+      @"ffs_1s_at", @"ffs_1s_opaque",
+      @"ffs_1s_mod_at", @"ffs_1s_mod_opaque",
+      @"ffs_2s_at", @"ffs_2s_opaque",
+    };
     MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [lib newFunctionWithName:@"fvs"];
-    pd.fragmentFunction = [lib newFunctionWithName:uses_fixed_function_alpha_test(st) ? @"ffs" : @"ffs_no_alpha_test"];
+    pd.fragmentFunction = [lib newFunctionWithName:kFragNames[v & 7]];
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
@@ -1509,11 +1582,11 @@ struct MetalGfx : Gfx {
       bool has[4] = {tex[0] != nil, tex[1] != nil, tex[2] != nil, tex[3] != nil};
       HFU fu; fill_fu(st, has, fu);
       id<MTLRenderCommandEncoder> e = pass();
-      id<MTLRenderPipelineState> want_pso = nil; uint64_t pkey = fixed_function_psokey(st);
+      id<MTLRenderPipelineState> want_pso = nil; uint64_t pkey = fixed_function_psokey(st, has);
       EncCache& C = ec;
       apply_state(e, st, l.transformed);
       if (st.ps) { SProg* pp = get_prog(st.ps); if (!pp) { skipped_shader++; return; } pkey = spso_key(st, 0, st.ps, 0, nullptr); want_pso = get_spso(st, pkey, nullptr, pp, nullptr, nullptr); pkey |= 1ull << 63; }
-      if (pkey != C.pso_key || !C.pso) { C.pso = want_pso ? want_pso : get_pso(st); C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
+      if (pkey != C.pso_key || !C.pso) { C.pso = want_pso ? want_pso : get_pso(st, has); C.pso_key = pkey; [e setRenderPipelineState:C.pso]; }
       if (!C.have_vu || memcmp(&vu, &C.vu, sizeof vu)) { C.vu = vu; C.have_vu = true; [e setVertexBytes:&vu length:sizeof vu atIndex:1]; }
       if (vbuf == C.vbuf) [e setVertexBufferOffset:voff atIndex:0];
       else { C.vbuf = vbuf; [e setVertexBuffer:vbuf offset:voff atIndex:0]; }

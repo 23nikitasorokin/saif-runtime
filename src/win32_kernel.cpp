@@ -338,7 +338,18 @@ API("kernel32", GetLocalTime, 1) {
   memcpy(rt.g.ptr(p), v, 16);
   return 0;
 });
-API("kernel32", GetTimeZoneInformation, 1) { memset(rt.g.ptr(rt.arg(0)), 0, 172); return 0; });
+API("kernel32", GetTimeZoneInformation, 1) {
+  uint32_t p = rt.arg(0);
+  if (p < 0x10000) return 0;
+  uint8_t* out = rt.g.ptr(p);
+  memset(out, 0, 172);
+  time_t now = time(nullptr);
+  struct tm lt; localtime_r(&now, &lt);
+  // TIME_ZONE_INFORMATION.Bias is in minutes: UTC = local + Bias => Bias = -tm_gmtoff / 60.
+  int32_t bias = -int32_t(lt.tm_gmtoff / 60);
+  memcpy(out, &bias, 4);
+  return lt.tm_isdst > 0 ? 2u : 1u;   // TIME_ZONE_ID_DAYLIGHT / TIME_ZONE_ID_STANDARD
+});
 API("kernel32", Sleep, 1) {
   uint32_t ms = rt.arg(0);
   if (rt.cur->timed_out) { rt.cur->timed_out = false; return 0; }

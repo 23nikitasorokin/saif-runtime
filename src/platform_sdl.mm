@@ -132,25 +132,63 @@ static void agent_ui_create() {
 
 static NSTextField* g_fps_label = nil;
 static bool g_fps_visible = true;
+static NSString* current_input_layout_short() {
+  using FnCopyCur = void* (*)();
+  using FnGetProp = CFTypeRef (*)(void*, CFStringRef);
+  static FnCopyCur fn_copy = nullptr;
+  static FnGetProp fn_prop = nullptr;
+  static CFStringRef kLangs = nullptr, kSourceID = nullptr;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    void* lib = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY);
+    if (!lib) return;
+    fn_copy = (FnCopyCur)dlsym(lib, "TISCopyCurrentKeyboardInputSource");
+    fn_prop = (FnGetProp)dlsym(lib, "TISGetInputSourceProperty");
+    CFStringRef* pLangs = (CFStringRef*)dlsym(lib, "kTISPropertyInputSourceLanguages");
+    CFStringRef* pSrc = (CFStringRef*)dlsym(lib, "kTISPropertyInputSourceID");
+    if (pLangs) kLangs = *pLangs;
+    if (pSrc) kSourceID = *pSrc;
+  });
+  if (!fn_copy || !fn_prop) return @"?";
+  void* src = fn_copy();
+  if (!src) return @"?";
+  NSString* code = nil;
+  if (kLangs) {
+    CFArrayRef langs = (CFArrayRef)fn_prop(src, kLangs);
+    if (langs && CFArrayGetCount(langs) > 0) {
+      CFStringRef l = (CFStringRef)CFArrayGetValueAtIndex(langs, 0);
+      if (l) {
+        NSString* s = (__bridge NSString*)l;
+        if (s.length >= 2) code = [[s substringToIndex:2] uppercaseString];
+      }
+    }
+  }
+  if (!code && kSourceID) {
+    CFStringRef sid = (CFStringRef)fn_prop(src, kSourceID);
+    if (sid) code = [[((__bridge NSString*)sid) componentsSeparatedByString:@"."].lastObject uppercaseString];
+  }
+  CFRelease(src);
+  return code ?: @"?";
+}
 static void fps_ui_create() {
   static const bool enabled = !getenv("SAIF_FPS_HUD") || strcmp(getenv("SAIF_FPS_HUD"), "0") != 0;
   if (!enabled) return;
   NSWindow* w = (NSWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
   if (!w) return;
   NSView* cv = w.contentView;
-  NSRect b = cv.bounds;
-  CGFloat W = 220, H = 22;
-  g_fps_label = [[NSTextField alloc] initWithFrame:NSMakeRect(10, b.size.height - H - 10, W, H)];
+  CGFloat W = 264, H = 24;
+  // Bottom-right corner of the game window.
+  g_fps_label = [[NSTextField alloc] initWithFrame:NSMakeRect(cv.bounds.size.width - W - 12, 12, W, H)];
   g_fps_label.editable = NO; g_fps_label.bordered = NO; g_fps_label.selectable = NO;
   g_fps_label.drawsBackground = YES;
-  g_fps_label.backgroundColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.62];
-  g_fps_label.textColor = [NSColor colorWithCalibratedRed:0.85 green:1.0 blue:0.85 alpha:1.0];
+  g_fps_label.backgroundColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.65];
+  g_fps_label.textColor = [NSColor colorWithCalibratedRed:0.86 green:1.0 blue:0.86 alpha:1.0];
   g_fps_label.alignment = NSTextAlignmentCenter;
   g_fps_label.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
   g_fps_label.wantsLayer = YES;
-  g_fps_label.layer.cornerRadius = 5;
-  g_fps_label.stringValue = [NSString stringWithFormat:@"Saif %s (%s)", SAIF_VERSION, SAIF_GIT_HASH];
-  g_fps_label.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
+  g_fps_label.layer.cornerRadius = 6;
+  g_fps_label.stringValue = [NSString stringWithFormat:@"Saif %s (%s)  %@", SAIF_VERSION, SAIF_GIT_HASH, current_input_layout_short()];
+  g_fps_label.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
   [cv addSubview:g_fps_label positioned:NSWindowAbove relativeTo:nil];
 }
 static void fps_ui_toggle() {
@@ -159,9 +197,10 @@ static void fps_ui_toggle() {
 }
 void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms) {
   if (!g_fps_label || !g_fps_visible) return;
+  NSString* layout = current_input_layout_short();
   NSString* txt = gpu_ms > 0.0f
-    ? [NSString stringWithFormat:@"%.0f FPS  %.1fms  GPU %.1fms", fps, frame_ms, gpu_ms]
-    : [NSString stringWithFormat:@"%.0f FPS  %.1fms", fps, frame_ms];
+    ? [NSString stringWithFormat:@"%.0f FPS  %.1fms  GPU %.1fms  [%@]", fps, frame_ms, gpu_ms, layout]
+    : [NSString stringWithFormat:@"%.0f FPS  %.1fms  [%@]", fps, frame_ms, layout];
   dispatch_async(dispatch_get_main_queue(), ^{
     if (g_fps_label) g_fps_label.stringValue = txt;
   });

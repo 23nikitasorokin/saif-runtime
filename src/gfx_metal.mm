@@ -634,6 +634,14 @@ struct MetalGfx : Gfx {
     void (*setFSmp)(id, SEL, id, NSUInteger) = nullptr;
     void (*drawIdx)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger, NSInteger, NSUInteger) = nullptr;
     void (*drawPrim)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger) = nullptr;
+    void (*setWinding)(id, SEL, MTLWinding) = nullptr;
+    void (*setDSS)(id, SEL, id) = nullptr;
+    void (*setStencil)(id, SEL, uint32_t) = nullptr;
+    void (*setVP)(id, SEL, MTLViewport) = nullptr;
+    void (*setScissor)(id, SEL, MTLScissorRect) = nullptr;
+    void (*setCull)(id, SEL, MTLCullMode) = nullptr;
+    void (*setFill)(id, SEL, MTLTriangleFillMode) = nullptr;
+    void (*setBias)(id, SEL, float, float, float) = nullptr;
     void ensure(id e) {
       Class c = object_getClass(e);
       if (c == cls) return;
@@ -647,6 +655,14 @@ struct MetalGfx : Gfx {
       setFSmp    = reinterpret_cast<decltype(setFSmp)>(class_getMethodImplementation(c, @selector(setFragmentSamplerState:atIndex:)));
       drawIdx    = reinterpret_cast<decltype(drawIdx)>(class_getMethodImplementation(c, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:)));
       drawPrim   = reinterpret_cast<decltype(drawPrim)>(class_getMethodImplementation(c, @selector(drawPrimitives:vertexStart:vertexCount:)));
+      setWinding = reinterpret_cast<decltype(setWinding)>(class_getMethodImplementation(c, @selector(setFrontFacingWinding:)));
+      setDSS     = reinterpret_cast<decltype(setDSS)>(class_getMethodImplementation(c, @selector(setDepthStencilState:)));
+      setStencil = reinterpret_cast<decltype(setStencil)>(class_getMethodImplementation(c, @selector(setStencilReferenceValue:)));
+      setVP      = reinterpret_cast<decltype(setVP)>(class_getMethodImplementation(c, @selector(setViewport:)));
+      setScissor = reinterpret_cast<decltype(setScissor)>(class_getMethodImplementation(c, @selector(setScissorRect:)));
+      setCull    = reinterpret_cast<decltype(setCull)>(class_getMethodImplementation(c, @selector(setCullMode:)));
+      setFill    = reinterpret_cast<decltype(setFill)>(class_getMethodImplementation(c, @selector(setTriangleFillMode:)));
+      setBias    = reinterpret_cast<decltype(setBias)>(class_getMethodImplementation(c, @selector(setDepthBias:slopeScale:clamp:)));
     }
   } eimp;
 
@@ -1566,27 +1582,28 @@ struct MetalGfx : Gfx {
 
   void apply_state(__unsafe_unretained id<MTLRenderCommandEncoder> e, const D3DState& st, bool transformed) {
     EncCache& C = ec;
-    if (!C.valid) { C = EncCache(); C.valid = true; [e setFrontFacingWinding:MTLWindingClockwise]; }
+    eimp.ensure(e);
+    if (!C.valid) { C = EncCache(); C.valid = true; eimp.setWinding(e, @selector(setFrontFacingWinding:), MTLWindingClockwise); }
     else if (C.have_misc && C.rs_gen == st.rs_gen && C.rs_xform == transformed) return;
     std::array<uint32_t, 16> dkey = dsskey(st);
-    if (dkey != C.dss_key || !C.dss) { C.dss = get_dss(st); C.dss_key = dkey; [e setDepthStencilState:C.dss]; }
-    if (st.rs[57] != C.stencil_ref || !C.have_misc) { C.stencil_ref = st.rs[57]; [e setStencilReferenceValue:C.stencil_ref]; }
+    if (dkey != C.dss_key || !C.dss) { C.dss = get_dss(st); C.dss_key = dkey; eimp.setDSS(e, @selector(setDepthStencilState:), C.dss); }
+    if (st.rs[57] != C.stencil_ref || !C.have_misc) { C.stencil_ref = st.rs[57]; eimp.setStencil(e, @selector(setStencilReferenceValue:), C.stencil_ref); }
     // XYZRHW coordinates are absolute in the render target: map them with the full viewport and clip with a scissor.
     MTLViewport vp = transformed ? MTLViewport{0, 0, double(w), double(h), 0, 1}
                                    : MTLViewport{st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3], st.viewport[4], st.viewport[5]};
-    if (!C.have_misc || memcmp(&vp, &C.vp, sizeof vp)) { C.vp = vp; [e setViewport:vp]; }
+    if (!C.have_misc || memcmp(&vp, &C.vp, sizeof vp)) { C.vp = vp; eimp.setVP(e, @selector(setViewport:), vp); }
     int32_t sx = 0, sy = 0, sw = w, sh = h;
     auto clampi = [](int32_t v, int32_t lo, int32_t hi) { return std::min(std::max(v, lo), hi); };
     if (st.rs[174]) { sx = clampi(st.scissor[0], 0, w); sy = clampi(st.scissor[1], 0, h); sw = clampi(st.scissor[2], sx, w) - sx; sh = clampi(st.scissor[3], sy, h) - sy; }
     else if (transformed) { sx = clampi(int32_t(st.viewport[0]), 0, w); sy = clampi(int32_t(st.viewport[1]), 0, h); sw = clampi(int32_t(st.viewport[0] + st.viewport[2]), sx, w) - sx; sh = clampi(int32_t(st.viewport[1] + st.viewport[3]), sy, h) - sy; }
     MTLScissorRect sc{NSUInteger(sx), NSUInteger(sy), NSUInteger(sw), NSUInteger(sh)};
-    if (!C.have_misc || memcmp(&sc, &C.sc, sizeof sc)) { C.sc = sc; [e setScissorRect:sc]; }
+    if (!C.have_misc || memcmp(&sc, &C.sc, sizeof sc)) { C.sc = sc; eimp.setScissor(e, @selector(setScissorRect:), sc); }
     uint32_t cull = st.rs[22] == 2 ? 1 : st.rs[22] == 3 ? 2 : 0;
-    if (!C.have_misc || cull != C.cull) { C.cull = cull; [e setCullMode:cull == 1 ? MTLCullModeFront : cull == 2 ? MTLCullModeBack : MTLCullModeNone]; }
+    if (!C.have_misc || cull != C.cull) { C.cull = cull; eimp.setCull(e, @selector(setCullMode:), cull == 1 ? MTLCullModeFront : cull == 2 ? MTLCullModeBack : MTLCullModeNone); }
     uint32_t fill = st.rs[8] == 2;
-    if (!C.have_misc || fill != C.fill) { C.fill = fill; [e setTriangleFillMode:fill ? MTLTriangleFillModeLines : MTLTriangleFillModeFill]; }
+    if (!C.have_misc || fill != C.fill) { C.fill = fill; eimp.setFill(e, @selector(setTriangleFillMode:), fill ? MTLTriangleFillModeLines : MTLTriangleFillModeFill); }
     uint32_t bias_bits[2] = {st.rs[195], st.rs[175]};
-    if (!C.have_misc || memcmp(bias_bits, C.bias, 8)) { memcpy(C.bias, bias_bits, 8); [e setDepthBias:bits_f(st.rs[195]) * 8388608.f slopeScale:bits_f(st.rs[175]) clamp:0]; }
+    if (!C.have_misc || memcmp(bias_bits, C.bias, 8)) { memcpy(C.bias, bias_bits, 8); eimp.setBias(e, @selector(setDepthBias:slopeScale:clamp:), bits_f(st.rs[195]) * 8388608.f, bits_f(st.rs[175]), 0); }
     C.have_misc = true;
     C.rs_gen = st.rs_gen;
     C.rs_xform = transformed;
@@ -1823,7 +1840,7 @@ struct MetalGfx : Gfx {
       if (ib && uint64_t(dc.start_index + icount) * (ib32 ? 4 : 2) > ib->size) { skipped_other++; why[5]++; return; }
       uint32_t lo, hi;
       int64_t vmax = INT64_MAX;
-      for (uint32_t s = 0; s < 16; s++) if (used & (1u << s)) vmax = std::min<int64_t>(vmax, int64_t(vcnt[s]) - 1);
+      for (uint32_t um = used; um; um &= um - 1) vmax = std::min<int64_t>(vmax, int64_t(vcnt[__builtin_ctz(um)]) - 1);
       bool hinted = dc.indexed && !fan && dc.num_verts > 0 && int64_t(dc.base_vertex) + dc.min_index >= 0;   // D3D tells us the referenced range
       if (hinted) {
         int64_t l0 = int64_t(dc.base_vertex) + dc.min_index, h0 = std::min<int64_t>(l0 + dc.num_verts - 1, vmax);

@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <vector>
 
+#include "d3d9.h"
 #include "guest.h"
 #include "win32.h"
 
@@ -1741,6 +1742,16 @@ API("saif", TestSphereTriPrecheck, 0) {
   return 1;
 });
 
+static uint32_t ft_EnterUiPhase(Ctx*, uint8_t*) {
+  gfx()->enter_ui_phase();
+  return 0u;
+}
+
+API("saif", EnterUiPhase, 0) {
+  gfx()->enter_ui_phase();
+  return 0;
+});
+
 API("saif", ProcessLineTriPrecheck, 0) {
   return 1;
 });
@@ -1755,6 +1766,40 @@ void apply_guest_patches(Runtime& rt) {
     {0x57c043, {0xdb, 0x44, 0x24, 0x10, 0x68}, {0xe9, 0xe5, 0x00, 0x00, 0x00}, "front-end hand cursor"},   // jmp 0x57c12d
     {0x57c135, {0xdb, 0x86, 0xbc, 0x00, 0x00, 0x00}, {0xeb, 0xf6, 0x90, 0x90, 0x90, 0x90}, "front-end arrow cursor"},   // jmp 0x57c12d
   };
+  if (getenv("GTA_RENDER_SCALE")) {
+    uint32_t t_ui = rt.make_thunk("saif", "EnterUiPhase");
+    rt.register_fast_thunk(t_ui, ft_EnterUiPhase, 0);
+    auto patch_ui_entry = [&](uint32_t va, const uint8_t* expect, size_t n, const char* name) {
+      uint8_t* m = rt.g.ptr(va);
+      if (memcmp(m, expect, n) != 0) {
+        fprintf(stderr, "[patch] %s UI-phase hook: bytes differ, not applied\n", name);
+        return;
+      }
+      uint32_t cur = rt.g.heap_alloc(0x40);
+      if (!cur) return;
+      uint8_t* s = rt.g.ptr(cur);
+      size_t k = 0;
+      s[k++] = 0x60;  // pushad
+      s[k++] = 0x9c;  // pushfd
+      s[k++] = 0xe8;  // call t_ui
+      int32_t r0 = int32_t(t_ui - (cur + uint32_t(k) + 4));
+      memcpy(s + k, &r0, 4); k += 4;
+      s[k++] = 0x9d;  // popfd
+      s[k++] = 0x61;  // popad
+      memcpy(s + k, expect, n); k += n;
+      s[k++] = 0xe9;  // jmp va + n
+      int32_t r1 = int32_t((va + uint32_t(n)) - (cur + uint32_t(k) + 4));
+      memcpy(s + k, &r1, 4); k += 4;
+      m[0] = 0xe9;
+      int32_t rj = int32_t(cur - (va + 5));
+      memcpy(m + 1, &rj, 4);
+      if (n > 5) memset(m + 5, 0x90, n - 5);
+    };
+    static const uint8_t r2d_orig[5] = {0xa1, 0x24, 0x7b, 0xc9, 0x00};        // Render2dStuff (0x53e230)
+    static const uint8_t dfe_orig[6] = {0x56, 0x8b, 0xf1, 0x8a, 0x46, 0x32};  // DrawFrontEnd (0x57c290)
+    patch_ui_entry(0x53e230, r2d_orig, sizeof r2d_orig, "Render2dStuff");
+    patch_ui_entry(0x57c290, dfe_orig, sizeof dfe_orig, "DrawFrontEnd");
+  }
   if (getenv("GTA_UNCAP")) {   // benchmarking: drop the game's 14 ms minimum frame time (the spin in 0x53e920) to expose real capacity
     uint8_t* m = rt.g.ptr(0x53e94a);
     if (m[0] == 0x83 && m[1] == 0xf8 && m[2] == 0x0e && m[3] == 0x72) m[2] = 0;

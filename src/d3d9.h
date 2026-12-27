@@ -89,6 +89,8 @@ struct Gfx {
   virtual void resize(uint32_t, uint32_t) {}
   virtual void begin_scene() {}
   virtual void end_scene() {}
+  // Called right before 2D HUD/UI/chat draws begin (allows split 3D render-scale with native-resolution UI).
+  virtual void enter_ui_phase() {}
   virtual void clear(const D3DState&, uint32_t flags, uint32_t color, float z, uint32_t stencil, uint32_t count, const int32_t* rects) {}
   virtual void draw(Runtime&, const D3DState&, const DrawCall&) {}
   virtual void present(Runtime&) {}

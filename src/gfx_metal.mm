@@ -814,12 +814,15 @@ struct MetalGfx : Gfx {
   id<MTLLibrary> lib = nil;
   CAMetalLayer* layer = nil;
   id<MTLTexture> color = nil, depth = nil, white = nil;
+  id<MTLTexture> scene_color = nil, scene_depth = nil, ui_color = nil, ui_depth = nil;
+  uint32_t scene_w = 0, scene_h = 0;
+  bool split_ui_scale = false, in_ui_phase = false;
   id<MTLTexture> front = nil; bool front_valid = false;   // copy of the last presented frame (SA-MP only)
   id<MTLCommandBuffer> cb = nil;
   id<MTLRenderCommandEncoder> enc = nil;
   id<MTLRenderPipelineState> blit_pso = nil;
   id<MTLSamplerState> blit_smp = nil;
-  uint32_t w = 0, h = 0;
+  uint32_t w = 0, h = 0, lw = 0, lh = 0;
   bool pend_clear_c = false, pend_clear_z = false, pend_clear_s = false;
   MTLClearColor pend_color{0, 0, 0, 1};
   double pend_z = 1.0;
@@ -929,7 +932,7 @@ struct MetalGfx : Gfx {
 
   // Render targets. Key 0 = the backbuffer; otherwise the id of the render-target texture (or of a CreateRenderTarget surface).
   // The members color/depth/w/h/pend_* always describe the *current* target; set_target() swaps them.
-  struct Tgt { id<MTLTexture> color = nil, depth = nil; uint32_t w = 0, h = 0; bool pc = true, pz_clear = true, ps_clear = true; MTLClearColor pcol{0, 0, 0, 1}; double pz = 1.0; uint32_t pst = 0; };
+  struct Tgt { id<MTLTexture> color = nil, depth = nil; uint32_t w = 0, h = 0, lw = 0, lh = 0; bool pc = true, pz_clear = true, ps_clear = true; MTLClearColor pcol{0, 0, 0, 1}; double pz = 1.0; uint32_t pst = 0; };
   std::unordered_map<uint32_t, Tgt> tgts;
   uint32_t cur_tgt = 0;
 
@@ -943,6 +946,7 @@ struct MetalGfx : Gfx {
     if (key == 0 || t.color) return &t;
     D3DObj& o = d3d_obj(key);
     t.w = std::max(o.width, 1u); t.h = std::max(o.height, 1u);
+    t.lw = t.w; t.lh = t.h;
     MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:t.w height:t.h mipmapped:NO];
     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;
     t.color = [dev newTextureWithDescriptor:d];
@@ -967,7 +971,7 @@ struct MetalGfx : Gfx {
     Tgt& c = tgts[cur_tgt];
     c.pc = pend_clear_c; c.pz_clear = pend_clear_z; c.ps_clear = pend_clear_s; c.pcol = pend_color; c.pz = pend_z; c.pst = pend_stencil;
     Tgt* n = ensure_tgt(key);
-    color = n->color; depth = n->depth; w = n->w; h = n->h;
+    color = n->color; depth = n->depth; w = n->w; h = n->h; lw = n->lw ? n->lw : n->w; lh = n->lh ? n->lh : n->h;
     pend_clear_c = n->pc; pend_clear_z = n->pz_clear; pend_clear_s = n->ps_clear; pend_color = n->pcol; pend_z = n->pz; pend_stencil = n->pst;
     cur_tgt = key;
   }
@@ -997,8 +1001,13 @@ struct MetalGfx : Gfx {
       if (!st) { Tgt* sT = ensure_tgt(tgt_key(src)); st = sT->color; }
       if (!st) return;
       uint32_t sw = uint32_t(st.width), sh = uint32_t(st.height);
-      uint32_t x0 = sr ? uint32_t(std::max(sr[0], 0)) : 0, y0 = sr ? uint32_t(std::max(sr[1], 0)) : 0;
-      uint32_t x1 = sr ? std::min<uint32_t>(sr[2], sw) : sw, y1 = sr ? std::min<uint32_t>(sr[3], sh) : sh;
+      double slw = double(sw), slh = double(sh);
+      if (!override_tex) { Tgt* sT = ensure_tgt(tgt_key(src)); if (sT->lw && sT->lh) { slw = double(sT->lw); slh = double(sT->lh); } }
+      auto clampu = [](int64_t v, uint32_t hi) { return v < 0 ? 0u : (v > int64_t(hi) ? hi : uint32_t(v)); };
+      uint32_t x0 = sr ? clampu(int64_t(std::floor(sr[0] * double(sw) / slw)), sw) : 0;
+      uint32_t y0 = sr ? clampu(int64_t(std::floor(sr[1] * double(sh) / slh)), sh) : 0;
+      uint32_t x1 = sr ? clampu(int64_t(std::ceil(sr[2] * double(sw) / slw)), sw) : sw;
+      uint32_t y1 = sr ? clampu(int64_t(std::ceil(sr[3] * double(sh) / slh)), sh) : sh;
       if (x1 <= x0 || y1 <= y0) return;
       uint32_t tw = std::max(d.width, 1u), th = std::max(d.height, 1u);
       uint32_t dx0 = dr ? uint32_t(std::max(dr[0], 0)) : 0, dy0 = dr ? uint32_t(std::max(dr[1], 0)) : 0;
@@ -1054,11 +1063,14 @@ struct MetalGfx : Gfx {
       if (!sT->color || !dT->color) return;
       id<MTLTexture> st = sT->color, dt = dT->color;
       float sw = float(st.width), sh = float(st.height), dw = float(dt.width), dh = float(dt.height);
-      float s0 = sr ? float(sr[0]) : 0, s1 = sr ? float(sr[1]) : 0, s2 = sr ? float(sr[2]) : sw, s3 = sr ? float(sr[3]) : sh;
-      float d0 = dr ? float(dr[0]) : 0, d1 = dr ? float(dr[1]) : 0, d2 = dr ? float(dr[2]) : dw, d3 = dr ? float(dr[3]) : dh;
-      s2 = std::min(s2, sw); s3 = std::min(s3, sh); d2 = std::min(d2, dw); d3 = std::min(d3, dh);
+      float slw = float(sT->lw ? sT->lw : st.width), slh = float(sT->lh ? sT->lh : st.height);
+      float dlw = float(dT->lw ? dT->lw : dt.width), dlh = float(dT->lh ? dT->lh : dt.height);
+      float s0 = sr ? float(sr[0]) : 0, s1 = sr ? float(sr[1]) : 0, s2 = sr ? float(sr[2]) : slw, s3 = sr ? float(sr[3]) : slh;
+      float d0 = dr ? float(dr[0]) : 0, d1 = dr ? float(dr[1]) : 0, d2 = dr ? float(dr[2]) : dlw, d3 = dr ? float(dr[3]) : dlh;
+      s2 = std::min(s2, slw); s3 = std::min(s3, slh); d2 = std::min(d2, dlw); d3 = std::min(d3, dlh);
       if (s2 <= s0 || s3 <= s1 || d2 <= d0 || d3 <= d1) return;
-      bool partial = d0 > 0 || d1 > 0 || d2 < dw || d3 < dh;
+      bool partial = d0 > 0 || d1 > 0 || d2 < dlw || d3 < dlh;
+      double dsx = double(dw) / double(dlw), dsy = double(dh) / double(dlh);
       bool fresh = dk == cur_tgt ? pend_clear_c : dT->pc;
       ensure_cb();
       MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1067,9 +1079,9 @@ struct MetalGfx : Gfx {
       rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
       rp.colorAttachments[0].storeAction = MTLStoreActionStore;
       id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-      [e setViewport:MTLViewport{d0, d1, d2 - d0, d3 - d1, 0, 1}];
+      [e setViewport:MTLViewport{d0 * dsx, d1 * dsy, (d2 - d0) * dsx, (d3 - d1) * dsy, 0, 1}];
       float rect[4] = {0, 0, 1, 1};
-      float uvr[4] = {s0 / sw, s1 / sh, (s2 - s0) / sw, (s3 - s1) / sh};
+      float uvr[4] = {s0 / slw, s1 / slh, (s2 - s0) / slw, (s3 - s1) / slh};
       // the full-screen triangle fills the viewport (= destination rect) with uv running over the source rect
       [e setRenderPipelineState:blit_pso];
       [e setVertexBytes:rect length:sizeof rect atIndex:0];
@@ -1138,20 +1150,97 @@ struct MetalGfx : Gfx {
     return true;
   }
 
+  static float read_render_scale() {
+    const char* s = getenv("GTA_RENDER_SCALE");
+    if (!s || !*s) return 1.0f;
+    char* end = nullptr;
+    float v = strtof(s, &end);
+    if (end == s || !std::isfinite(v)) return 1.0f;
+    return std::min(std::max(v, 0.35f), 1.0f);
+  }
   void resize(uint32_t W, uint32_t H) override {
     end_pass();
-    w = W; h = H;
-    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+    static const float scale = read_render_scale();
+    static const bool scale_ui = getenv("GTA_SCALE_UI") != nullptr;
+    lw = W; lh = H;
+    split_ui_scale = (scale < 0.999f && !scale_ui);
+    scene_w = (scale < 0.999f) ? std::max(64u, uint32_t(std::lround(W * scale))) : W;
+    scene_h = (scale < 0.999f) ? std::max(64u, uint32_t(std::lround(H * scale))) : H;
+    w = scene_w; h = scene_h;
+    static bool logged = false;
+    if (!logged && scale < 0.999f) {
+      logged = true;
+      fprintf(stderr, "[metal] GTA_RENDER_SCALE=%.2f (3D %ux%u -> %s %ux%u)\n",
+              scale, scene_w, scene_h, split_ui_scale ? "native UI" : "scaled UI", W, H);
+    }
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:scene_w height:scene_h mipmapped:NO];
     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;
-    color = [dev newTextureWithDescriptor:d];
+    scene_color = [dev newTextureWithDescriptor:d];
+    color = scene_color;
     front = nil; front_valid = false;
-    MTLTextureDescriptor* z = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:W height:H mipmapped:NO];
+    MTLTextureDescriptor* z = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:scene_w height:scene_h mipmapped:NO];
     z.usage = MTLTextureUsageRenderTarget; z.storageMode = MTLStorageModePrivate;
-    depth = [dev newTextureWithDescriptor:z];
+    scene_depth = [dev newTextureWithDescriptor:z];
+    depth = scene_depth;
+    if (split_ui_scale) {
+      MTLTextureDescriptor* ud = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+      ud.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; ud.storageMode = MTLStorageModePrivate;
+      ui_color = [dev newTextureWithDescriptor:ud];
+      MTLTextureDescriptor* uz = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:W height:H mipmapped:NO];
+      uz.usage = MTLTextureUsageRenderTarget; uz.storageMode = MTLStorageModePrivate;
+      ui_depth = [dev newTextureWithDescriptor:uz];
+    } else {
+      ui_color = nil; ui_depth = nil;
+    }
+    in_ui_phase = false;
     pend_clear_c = pend_clear_z = pend_clear_s = true;
     Tgt& bb = tgts[0];
-    bb.color = color; bb.depth = depth; bb.w = W; bb.h = H; bb.pc = bb.pz_clear = bb.ps_clear = true;
+    bb.color = scene_color; bb.depth = scene_depth; bb.w = scene_w; bb.h = scene_h; bb.lw = W; bb.lh = H; bb.pc = bb.pz_clear = bb.ps_clear = true;
     cur_tgt = 0;
+  }
+
+  void enter_ui_phase() override {
+    if (!split_ui_scale || in_ui_phase || !ui_color || !scene_color) return;
+    uint32_t prev_tgt = cur_tgt;
+    if (prev_tgt != 0) set_target(0);
+    if (pend_clear_c || pend_clear_z || pend_clear_s) pass();
+    end_pass();
+    ensure_cb();
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = ui_color;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    static const float full_rect[4] = {0, 0, 1, 1};
+    [e setRenderPipelineState:blit_pso];
+    [e setVertexBytes:full_rect length:sizeof full_rect atIndex:0];
+    [e setVertexBytes:full_rect length:sizeof full_rect atIndex:1];
+    [e setFragmentTexture:scene_color atIndex:0];
+    [e setFragmentSamplerState:blit_smp atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    Tgt& bb = tgts[0];
+    bb.color = ui_color; bb.depth = ui_depth;
+    bb.w = lw; bb.h = lh; bb.lw = lw; bb.lh = lh;
+    bb.pc = false; bb.pz_clear = true; bb.ps_clear = true; bb.pz = 1.0; bb.pst = 0;
+    color = ui_color; depth = ui_depth; w = lw; h = lh;
+    pend_clear_c = false; pend_clear_z = true; pend_clear_s = true; pend_z = 1.0; pend_stencil = 0;
+    in_ui_phase = true;
+    static bool logged = false;
+    if (!logged) { logged = true; fprintf(stderr, "[metal] split UI upscale active (3D %ux%u -> UI %ux%u)\n", scene_w, scene_h, lw, lh); }
+    if (prev_tgt != 0) set_target(prev_tgt);
+  }
+
+  void reset_to_scene_bb() {
+    if (!split_ui_scale || !scene_color) return;
+    Tgt& bb = tgts[0];
+    bb.color = scene_color; bb.depth = scene_depth;
+    bb.w = scene_w; bb.h = scene_h; bb.lw = lw; bb.lh = lh;
+    if (cur_tgt == 0) {
+      color = scene_color; depth = scene_depth;
+      w = scene_w; h = scene_h;
+    }
+    in_ui_phase = false;
   }
 
   void end_pass() { if (enc) { [enc endEncoding]; enc = nil; } }
@@ -1566,7 +1655,7 @@ struct MetalGfx : Gfx {
 
   void fill_svu(const D3DState& st, HSceneVU& u) {
     memcpy(u.view, st.view, 64); memcpy(u.proj, st.proj, 64);
-    u.vp[0] = w; u.vp[1] = h; u.vp[2] = 0; u.vp[3] = 0;
+    u.vp[0] = float(lw ? lw : w); u.vp[1] = float(lh ? lh : h); u.vp[2] = 0; u.vp[3] = 0;
     uint32_t amb = st.rs[139];
     u.amb[0] = ((amb >> 16) & 255) / 255.f; u.amb[1] = ((amb >> 8) & 255) / 255.f; u.amb[2] = (amb & 255) / 255.f; u.amb[3] = (amb >> 24) / 255.f;
     // fog: table mode wins over vertex mode
@@ -1955,13 +2044,24 @@ struct MetalGfx : Gfx {
     if (dkey != C.dss_key || !C.dss) { C.dss = get_dss(st); C.dss_key = dkey; eimp.setDSS(e, @selector(setDepthStencilState:), C.dss); }
     if (st.rs[57] != C.stencil_ref || !C.have_misc) { C.stencil_ref = st.rs[57]; eimp.setStencil(e, @selector(setStencilReferenceValue:), C.stencil_ref); }
     // XYZRHW coordinates are absolute in the render target: map them with the full viewport and clip with a scissor.
+    double rsx = (lw && lw != w) ? double(w) / double(lw) : 1.0;
+    double rsy = (lh && lh != h) ? double(h) / double(lh) : 1.0;
     MTLViewport vp = transformed ? MTLViewport{0, 0, double(w), double(h), 0, 1}
-                                   : MTLViewport{st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3], st.viewport[4], st.viewport[5]};
+                                   : MTLViewport{st.viewport[0] * rsx, st.viewport[1] * rsy, st.viewport[2] * rsx, st.viewport[3] * rsy, st.viewport[4], st.viewport[5]};
     if (!C.have_misc || memcmp(&vp, &C.vp, sizeof vp)) { C.vp = vp; eimp.setVP(e, @selector(setViewport:), vp); }
-    int32_t sx = 0, sy = 0, sw = w, sh = h;
+    int32_t sx = 0, sy = 0, sw = int32_t(w), sh = int32_t(h);
     auto clampi = [](int32_t v, int32_t lo, int32_t hi) { return std::min(std::max(v, lo), hi); };
-    if (st.rs[174]) { sx = clampi(st.scissor[0], 0, w); sy = clampi(st.scissor[1], 0, h); sw = clampi(st.scissor[2], sx, w) - sx; sh = clampi(st.scissor[3], sy, h) - sy; }
-    else if (transformed) { sx = clampi(int32_t(st.viewport[0]), 0, w); sy = clampi(int32_t(st.viewport[1]), 0, h); sw = clampi(int32_t(st.viewport[0] + st.viewport[2]), sx, w) - sx; sh = clampi(int32_t(st.viewport[1] + st.viewport[3]), sy, h) - sy; }
+    if (st.rs[174]) {
+      sx = clampi(int32_t(std::floor(st.scissor[0] * rsx)), 0, int32_t(w));
+      sy = clampi(int32_t(std::floor(st.scissor[1] * rsy)), 0, int32_t(h));
+      sw = clampi(int32_t(std::ceil(st.scissor[2] * rsx)), sx, int32_t(w)) - sx;
+      sh = clampi(int32_t(std::ceil(st.scissor[3] * rsy)), sy, int32_t(h)) - sy;
+    } else if (transformed) {
+      sx = clampi(int32_t(std::floor(st.viewport[0] * rsx)), 0, int32_t(w));
+      sy = clampi(int32_t(std::floor(st.viewport[1] * rsy)), 0, int32_t(h));
+      sw = clampi(int32_t(std::ceil((st.viewport[0] + st.viewport[2]) * rsx)), sx, int32_t(w)) - sx;
+      sh = clampi(int32_t(std::ceil((st.viewport[1] + st.viewport[3]) * rsy)), sy, int32_t(h)) - sy;
+    }
     MTLScissorRect sc{NSUInteger(sx), NSUInteger(sy), NSUInteger(sw), NSUInteger(sh)};
     if (!C.have_misc || memcmp(&sc, &C.sc, sizeof sc)) { C.sc = sc; eimp.setScissor(e, @selector(setScissorRect:), sc); }
     uint32_t cull = st.rs[22] == 2 ? 1 : st.rs[22] == 3 ? 2 : 0;
@@ -2387,11 +2487,12 @@ struct MetalGfx : Gfx {
         C.raw_const_bound = true;
         eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), raw_const_buf, 0, 3);
       }
-      if (!C.have_svu || C.svu_gen != st.svu_gen || C.svu_w != w || C.svu_h != h) {
-        if (!l.transformed || !C.have_svu || C.svu_w != w || C.svu_h != h) {
+      uint32_t sv_w = lw ? lw : w, sv_h = lh ? lh : h;
+      if (!C.have_svu || C.svu_gen != st.svu_gen || C.svu_w != sv_w || C.svu_h != sv_h) {
+        if (!l.transformed || !C.have_svu || C.svu_w != sv_w || C.svu_h != sv_h) {
           fill_svu(st, C.svu);
           C.have_svu = true;
-          C.svu_gen = st.svu_gen; C.svu_w = w; C.svu_h = h;
+          C.svu_gen = st.svu_gen; C.svu_w = sv_w; C.svu_h = sv_h;
           eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.svu, sizeof C.svu, 2);
         }
       }
@@ -2486,6 +2587,7 @@ struct MetalGfx : Gfx {
         }
         [cb commit];
         cb = nil;
+        reset_to_scene_bb();
         if (samp_enabled()) { pend_clear_c = true; pend_color = MTLClearColorMake(0, 0, 0, 1); }
         return;
       }
@@ -2498,8 +2600,9 @@ struct MetalGfx : Gfx {
         id<CAMetalDrawable> dr = [layer nextDrawable];
         nd_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - nt0).count());
         if (dr) {
-          float sx = float(dw) / w, sy = float(dh) / h, s = std::min(sx, sy);
-          float rw = w * s / dw, rh = h * s / dh;  // normalised size of the letterboxed image
+          float alw = float(lw ? lw : w), alh = float(lh ? lh : h);
+          float sx = float(dw) / alw, sy = float(dh) / alh, s = std::min(sx, sy);
+          float rw = alw * s / dw, rh = alh * s / dh;  // normalised size of the letterboxed image
           bool full_cover = (rw >= 0.9999f && rh >= 0.9999f);
           MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
           rp.colorAttachments[0].texture = dr.texture;
@@ -2521,6 +2624,7 @@ struct MetalGfx : Gfx {
       }
       [cb commit];
       cb = nil;
+      reset_to_scene_bb();
       if (!overflow_bufs.empty()) overflow_bufs.clear();
       // SA-MP's join/connect screen draws only the UI (no world pass clears colour), so the cached chat texture would blend over the previous
       // frame and leave scrolled lines behind as ghosts. Treat the backbuffer as discarded after present there; singleplayer keeps its contents.

@@ -422,6 +422,379 @@ static uint32_t ft_Control87(Ctx* c, uint8_t* base) {
   s_cw = uint16_t((new_val & mask) | (old_cw & ~mask));
   return uint32_t(int32_t(int16_t(old_cw)));
 }
+static inline bool sphere_tri_hit_core(float cx, float cy, float cz, float r, const int16_t* verts, const uint16_t* tri, const int16_t* pl) {
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  constexpr float kInv128  = 1.0f / 128.0f;
+  float nx = float(pl[0]) * kInv4096, ny = float(pl[1]) * kInv4096, nz = float(pl[2]) * kInv4096;
+  float d  = float(pl[3]) * kInv128;
+  float plane_dist = ((nx * cx + nz * cz) + ny * cy) - d;
+  float abs_dist = fabsf(plane_dist);
+  if (abs_dist > r) return false;
+  const int16_t* p0 = verts + uint32_t(tri[0]) * 3;
+  const int16_t* p1 = verts + uint32_t(tri[1]) * 3;
+  const int16_t* p2 = verts + uint32_t(tri[2]) * 3;
+  float v0x = float(p0[0]) * kInv128, v0y = float(p0[1]) * kInv128, v0z = float(p0[2]) * kInv128;
+  float v1x = float(p1[0]) * kInv128, v1y = float(p1[1]) * kInv128, v1z = float(p1[2]) * kInv128;
+  float v2x = float(p2[0]) * kInv128, v2y = float(p2[1]) * kInv128, v2z = float(p2[2]) * kInv128;
+  float e1x = v1x - v0x, e1y = v1y - v0y, e1z = v1z - v0z;
+  float len1 = sqrtf((e1z * e1z + e1y * e1y) + e1x * e1x);
+  if (len1 <= 0.0f) return false;
+  float inv1 = 1.0f / len1;
+  float axx = e1x * inv1, axy = e1y * inv1, axz = e1z * inv1;
+  float ayx = nz * axy - axz * ny, ayy = axz * nx - nz * axx, ayz = axx * ny - nx * axy;
+  float r2x = v2x - v0x, r2y = v2y - v0y, r2z = v2z - v0z;
+  float u2 = (r2y * axy + r2x * axx) + r2z * axz;
+  float w2 = (r2x * ayx + r2z * ayz) + r2y * ayy;
+  float rcx = cx - v0x, rcy = cy - v0y, rcz = cz - v0z;
+  float uc = (rcx * axx + rcz * axz) + rcy * axy;
+  float wc = (rcx * ayx + rcz * ayz) + rcy * ayy;
+  if (w2 > 0.0f) {
+    if (wc >= 0.0f) {
+      float cr0 = u2 * wc - uc * w2;
+      float cr1 = (len1 - u2) * wc - (len1 - uc) * w2;
+      if (cr0 >= 0.0f && cr1 <= 0.0f) return true;
+    }
+  } else if (wc <= 0.0f) {
+    float cr0 = u2 * wc - uc * w2;
+    float cr1 = (len1 - u2) * wc - (len1 - uc) * w2;
+    if (cr0 <= 0.0f && cr1 >= 0.0f) return true;
+  }
+  float rad_sq = r * r;
+  auto pt_seg = [&](float x0, float y0, float x1, float y1) {
+    float sx = x1 - x0, sy = y1 - y0;
+    float l2 = sx * sx + sy * sy;
+    float t = l2 > 0.0f ? ((uc - x0) * sx + (wc - y0) * sy) / l2 : 0.0f;
+    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    float dx = uc - (x0 + sx * t), dy = wc - (y0 + sy * t);
+    return (dx * dx + dy * dy + abs_dist * abs_dist) <= rad_sq;
+  };
+  return pt_seg(0.0f, 0.0f, len1, 0.0f) || pt_seg(len1, 0.0f, u2, w2) || pt_seg(u2, w2, 0.0f, 0.0f);
+}
+
+static inline bool line_tri_hit_core(float sx, float sy, float sz, float ex, float ey, float ez,
+                                     float dx, float dy, float dz,
+                                     const int16_t* verts, const uint16_t* tri, const uint8_t* plane_b) {
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  constexpr float kInv128  = 1.0f / 128.0f;
+  const int16_t* pl = reinterpret_cast<const int16_t*>(plane_b);
+  float nx = float(pl[0]) * kInv4096, ny = float(pl[1]) * kInv4096, nz = float(pl[2]) * kInv4096;
+  float d  = float(pl[3]) * kInv128;
+  float d0 = ((nx * sx + ny * sy) + nz * sz) - d;
+  float d1 = ((nz * ez + ny * ey) + nx * ex) - d;
+  if (!(d1 * d0 <= 0.0f)) return false;
+  float denom = (dz * nz + dy * ny) + dx * nx;
+  if (denom == 0.0f) return false;
+  float t = -d0 / denom;
+  float hx = sx + dx * t, hy = sy + dy * t, hz = sz + dz * t;
+  const int16_t* p0 = verts + uint32_t(tri[0]) * 3;
+  const int16_t* p1 = verts + uint32_t(tri[1]) * 3;
+  const int16_t* p2 = verts + uint32_t(tri[2]) * 3;
+  uint8_t orient = plane_b[8];
+  if (orient > 5) return false;
+  float pu, pv, au, av, bu, bv, cu, cv;
+  switch (orient) {
+    case 0: pu = hy; pv = hz; au = float(p0[1])*kInv128; av = float(p0[2])*kInv128; bu = float(p1[1])*kInv128; bv = float(p1[2])*kInv128; cu = float(p2[1])*kInv128; cv = float(p2[2])*kInv128; break;
+    case 1: pu = hy; pv = hz; au = float(p0[1])*kInv128; av = float(p0[2])*kInv128; bu = float(p2[1])*kInv128; bv = float(p2[2])*kInv128; cu = float(p1[1])*kInv128; cv = float(p1[2])*kInv128; break;
+    case 2: pu = hx; pv = hz; au = float(p0[0])*kInv128; av = float(p0[2])*kInv128; bu = float(p2[0])*kInv128; bv = float(p2[2])*kInv128; cu = float(p1[0])*kInv128; cv = float(p1[2])*kInv128; break;
+    case 3: pu = hx; pv = hz; au = float(p0[0])*kInv128; av = float(p0[2])*kInv128; bu = float(p1[0])*kInv128; bv = float(p1[2])*kInv128; cu = float(p2[0])*kInv128; cv = float(p2[2])*kInv128; break;
+    case 4: pu = hx; pv = hy; au = float(p0[0])*kInv128; av = float(p0[1])*kInv128; bu = float(p1[0])*kInv128; bv = float(p1[1])*kInv128; cu = float(p2[0])*kInv128; cv = float(p2[1])*kInv128; break;
+    default: pu = hx; pv = hy; au = float(p0[0])*kInv128; av = float(p0[1])*kInv128; bu = float(p2[0])*kInv128; bv = float(p2[1])*kInv128; cu = float(p1[0])*kInv128; cv = float(p1[1])*kInv128; break;
+  }
+  if (((cv - av) * (pu - au) - (cu - au) * (pv - av)) < 0.0f) return false;
+  if (((pu - au) * (bv - av) - (pv - av) * (bu - au)) > 0.0f) return false;
+  if (((bv - cv) * (pu - cu) - (pv - cv) * (bu - cu)) < 0.0f) return false;
+  return true;
+}
+
+static uint32_t ft_LineTriLoop(Ctx* c, uint8_t* base) {
+  uint32_t col_data = ft_arg(c, base, 0);
+  uint32_t orig_esp = c->r[4] + 8;
+  int32_t i; memcpy(&i, base + orig_esp + 0x14, 4);
+  i = int16_t(i);
+  int16_t end_i; memcpy(&end_i, base + col_data + 4, 2);
+  if (i >= end_i) return 0u;
+  uint32_t verts_p, tris_p, planes_p;
+  memcpy(&verts_p, base + col_data + 0x14, 4);
+  memcpy(&tris_p,  base + col_data + 0x18, 4);
+  memcpy(&planes_p, base + col_data + 0x1c, 4);
+  if (verts_p < 0x10000 || tris_p < 0x10000 || planes_p < 0x10000) return 0u;
+  const float* ln = reinterpret_cast<const float*>(base + orig_esp + 0x38);
+  float sx = ln[0], sy = ln[1], sz = ln[2], ex = ln[4], ey = ln[5], ez = ln[6];
+  float dx = ex - sx, dy = ey - sy, dz = ez - sz;
+  const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
+  const uint8_t* tris = base + tris_p;
+  const uint8_t* planes = base + planes_p;
+  const uint8_t* surf_base = base + 0xb79538u + 0x94u;
+  for (; i < end_i; i++) {
+    uint32_t surf = tris[uint32_t(i) * 8 + 6];
+    uint32_t sflags; memcpy(&sflags, surf_base + surf * 12, 4);
+    if (!((sflags >> 19) & 1u)) continue;
+    const uint16_t* tri = reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8);
+    if (line_tri_hit_core(sx, sy, sz, ex, ey, ez, dx, dy, dz, verts, tri, planes + uint32_t(i) * 10)) {
+      memcpy(base + orig_esp + 0x14, &i, 4);
+      return 1u;
+    }
+  }
+  memcpy(base + orig_esp + 0x14, &i, 4);
+  return 0u;
+}
+
+static inline uint32_t sphere_plane_mask4(float cxs, float cys, float czs, float r, const uint8_t* planes_4) {
+  const int16_t* p0 = reinterpret_cast<const int16_t*>(planes_4 + 0);
+  const int16_t* p1 = reinterpret_cast<const int16_t*>(planes_4 + 10);
+  const int16_t* p2 = reinterpret_cast<const int16_t*>(planes_4 + 20);
+  const int16_t* p3 = reinterpret_cast<const int16_t*>(planes_4 + 30);
+  constexpr float kInv128 = 1.0f / 128.0f;
+  float32x4_t nx = {float(p0[0]), float(p1[0]), float(p2[0]), float(p3[0])};
+  float32x4_t ny = {float(p0[1]), float(p1[1]), float(p2[1]), float(p3[1])};
+  float32x4_t nz = {float(p0[2]), float(p1[2]), float(p2[2]), float(p3[2])};
+  float32x4_t d  = {float(p0[3]), float(p1[3]), float(p2[3]), float(p3[3])};
+  float32x4_t acc = vmulq_n_f32(nx, cxs);
+  acc = vmlaq_n_f32(acc, ny, cys);
+  acc = vmlaq_n_f32(acc, nz, czs);
+  float32x4_t dist = vsubq_f32(acc, vmulq_n_f32(d, kInv128));
+  uint32x4_t m = vcleq_f32(vabsq_f32(dist), vdupq_n_f32(r));
+  uint32_t bits = 0;
+  if (vgetq_lane_u32(m, 0)) bits |= 1u;
+  if (vgetq_lane_u32(m, 1)) bits |= 2u;
+  if (vgetq_lane_u32(m, 2)) bits |= 4u;
+  if (vgetq_lane_u32(m, 3)) bits |= 8u;
+  return bits;
+}
+
+static uint32_t ft_TestSphereBox(Ctx* c, uint8_t* base) {
+  uint32_t sp_p = ft_arg(c, base, 0), bx_p = ft_arg(c, base, 1);
+  if (sp_p < 0x10000 || bx_p < 0x10000) return 0u;
+  const float* s = reinterpret_cast<const float*>(base + sp_p);
+  const float* b = reinterpret_cast<const float*>(base + bx_p);
+  float cx = s[0], cy = s[1], cz = s[2], r = s[3];
+  return (cx + r >= b[0] && cx - r <= b[3] &&
+          cy + r >= b[1] && cy - r <= b[4] &&
+          cz + r >= b[2] && cz - r <= b[5]) ? 1u : 0u;
+}
+
+static uint32_t ft_HoodlumLineTriLoop(Ctx* c, uint8_t* base) {
+  int32_t i = int32_t(ft_arg(c, base, 0));
+  uint32_t col_data = ft_arg(c, base, 1);
+  uint32_t orig_esp = c->r[4] + 12;
+  int16_t end_i; memcpy(&end_i, base + col_data + 4, 2);
+  if (i >= end_i) return 0u;
+  uint32_t verts_p, tris_p, planes_p;
+  memcpy(&verts_p,  base + col_data + 0x14, 4);
+  memcpy(&tris_p,   base + col_data + 0x18, 4);
+  memcpy(&planes_p, base + col_data + 0x1c, 4);
+  if (verts_p < 0x10000 || tris_p < 0x10000 || planes_p < 0x10000) return 0u;
+  const uint8_t chk_b12 = base[orig_esp + 0x54];
+  const uint8_t chk_b13 = base[orig_esp + 0x58];
+  const float* ln = reinterpret_cast<const float*>(base + orig_esp + 0x24);
+  float sx = ln[0], sy = ln[1], sz = ln[2], ex = ln[4], ey = ln[5], ez = ln[6];
+  float dx = ex - sx, dy = ey - sy, dz = ez - sz;
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  float sxs = sx * kInv4096, sys = sy * kInv4096, szs = sz * kInv4096;
+  float exs = ex * kInv4096, eys = ey * kInv4096, ezs = ez * kInv4096;
+  const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
+  const uint8_t* tris = base + tris_p;
+  const uint8_t* planes = base + planes_p;
+  const uint8_t* surf_base = base + 0xb79538u + 0x94u;
+  constexpr float kInv128 = 1.0f / 128.0f;
+  for (; i + 4 <= end_i; i += 4) {
+    const uint8_t* pb = planes + uint32_t(i) * 10;
+    const int16_t* p0 = reinterpret_cast<const int16_t*>(pb + 0);
+    const int16_t* p1 = reinterpret_cast<const int16_t*>(pb + 10);
+    const int16_t* p2 = reinterpret_cast<const int16_t*>(pb + 20);
+    const int16_t* p3 = reinterpret_cast<const int16_t*>(pb + 30);
+    float32x4_t nx = {float(p0[0]), float(p1[0]), float(p2[0]), float(p3[0])};
+    float32x4_t ny = {float(p0[1]), float(p1[1]), float(p2[1]), float(p3[1])};
+    float32x4_t nz = {float(p0[2]), float(p1[2]), float(p2[2]), float(p3[2])};
+    float32x4_t d  = vmulq_n_f32((float32x4_t){float(p0[3]), float(p1[3]), float(p2[3]), float(p3[3])}, kInv128);
+    float32x4_t d0 = vsubq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(nx, sxs), ny, sys), nz, szs), d);
+    float32x4_t d1 = vsubq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(nx, exs), ny, eys), nz, ezs), d);
+    uint32x4_t m = vcleq_f32(vmulq_f32(d0, d1), vdupq_n_f32(0.0f));
+    uint64x2_t m64 = vreinterpretq_u64_u32(m);
+    if ((vgetq_lane_u64(m64, 0) | vgetq_lane_u64(m64, 1)) == 0) continue;
+    uint32_t lane[4]; vst1q_u32(lane, m);
+    for (int k = 0; k < 4; k++) {
+      if (!lane[k]) continue;
+      int32_t idx = i + k;
+      if (chk_b12 || chk_b13) {
+        uint32_t surf = tris[uint32_t(idx) * 8 + 6];
+        uint32_t sflags; memcpy(&sflags, surf_base + surf * 12, 4);
+        if (chk_b12 && ((sflags >> 12) & 1u)) continue;
+        if (chk_b13 && ((sflags >> 13) & 1u)) continue;
+      }
+      if (line_tri_hit_core(sx, sy, sz, ex, ey, ez, dx, dy, dz, verts,
+                            reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), planes + uint32_t(idx) * 10))
+        return 1u;
+    }
+  }
+  for (; i < end_i; i++) {
+    if (chk_b12 || chk_b13) {
+      uint32_t surf = tris[uint32_t(i) * 8 + 6];
+      uint32_t sflags; memcpy(&sflags, surf_base + surf * 12, 4);
+      if (chk_b12 && ((sflags >> 12) & 1u)) continue;
+      if (chk_b13 && ((sflags >> 13) & 1u)) continue;
+    }
+    if (line_tri_hit_core(sx, sy, sz, ex, ey, ez, dx, dy, dz, verts,
+                          reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8), planes + uint32_t(i) * 10))
+      return 1u;
+  }
+  return 0u;
+}
+
+static uint32_t ft_SphereTriLoopRange(Ctx* c, uint8_t* base) {
+  uint32_t node_p = ft_arg(c, base, 0);
+  uint32_t col_data = ft_arg(c, base, 1);
+  uint32_t orig_esp = c->r[4] + 12;
+  int16_t start_i, end_i;
+  memcpy(&start_i, base + node_p + 0x18, 2);
+  memcpy(&end_i,   base + node_p + 0x1a, 2);
+  if (start_i > end_i) return 0u;
+  int32_t out_cnt; memcpy(&out_cnt, base + orig_esp + 0x44, 4);
+  if (out_cnt >= 0x257) return 0u;
+  uint32_t verts_p, tris_p, planes_p;
+  memcpy(&verts_p, base + col_data + 0x14, 4);
+  memcpy(&tris_p,  base + col_data + 0x18, 4);
+  memcpy(&planes_p, base + col_data + 0x1c, 4);
+  const float* sp = reinterpret_cast<const float*>(base + orig_esp + 0x58);
+  float cx = sp[0], cy = sp[1], cz = sp[2], r = sp[3];
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  float cxs = cx * kInv4096, cys = cy * kInv4096, czs = cz * kInv4096;
+  const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
+  const uint8_t* tris = base + tris_p;
+  const uint8_t* planes = base + planes_p;
+  int32_t* out_arr = reinterpret_cast<int32_t*>(base + 0x9666e0u);
+  int32_t i = start_i;
+  for (; i + 4 <= end_i + 1; i += 4) {
+    uint32_t mask = sphere_plane_mask4(cxs, cys, czs, r, planes + uint32_t(i) * 10);
+    while (mask) {
+      int k = __builtin_ctz(mask); mask &= mask - 1;
+      int32_t idx = i + k;
+      if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10))) {
+        out_arr[out_cnt++] = idx;
+        if (out_cnt >= 0x257) { memcpy(base + orig_esp + 0x44, &out_cnt, 4); return 0u; }
+      }
+    }
+  }
+  for (; i <= end_i; i++) {
+    const uint16_t* tri = reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8);
+    const int16_t* pl = reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10);
+    if (sphere_tri_hit_core(cx, cy, cz, r, verts, tri, pl)) {
+      out_arr[out_cnt++] = i;
+      if (out_cnt >= 0x257) break;
+    }
+  }
+  memcpy(base + orig_esp + 0x44, &out_cnt, 4);
+  return 0u;
+}
+
+static uint32_t ft_SphereTriLoopAll(Ctx* c, uint8_t* base) {
+  int32_t start_i = int32_t(ft_arg(c, base, 0));
+  uint32_t col_data = ft_arg(c, base, 1);
+  uint32_t orig_esp = c->r[4] + 12;
+  int16_t end_i; memcpy(&end_i, base + col_data + 4, 2);
+  int32_t out_cnt; memcpy(&out_cnt, base + orig_esp + 0x44, 4);
+  if (start_i >= end_i || out_cnt >= 0x257) return uint32_t(out_cnt);
+  uint32_t verts_p, tris_p, planes_p;
+  memcpy(&verts_p, base + col_data + 0x14, 4);
+  memcpy(&tris_p,  base + col_data + 0x18, 4);
+  memcpy(&planes_p, base + col_data + 0x1c, 4);
+  const float* sp = reinterpret_cast<const float*>(base + orig_esp + 0x58);
+  float cx = sp[0], cy = sp[1], cz = sp[2], r = sp[3];
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  float cxs = cx * kInv4096, cys = cy * kInv4096, czs = cz * kInv4096;
+  const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
+  const uint8_t* tris = base + tris_p;
+  const uint8_t* planes = base + planes_p;
+  int32_t* out_arr = reinterpret_cast<int32_t*>(base + 0x9666e0u);
+  int32_t i = start_i;
+  for (; i + 4 <= end_i; i += 4) {
+    uint32_t mask = sphere_plane_mask4(cxs, cys, czs, r, planes + uint32_t(i) * 10);
+    while (mask) {
+      int k = __builtin_ctz(mask); mask &= mask - 1;
+      int32_t idx = i + k;
+      if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10))) {
+        out_arr[out_cnt++] = idx;
+        if (out_cnt >= 0x257) { memcpy(base + orig_esp + 0x44, &out_cnt, 4); return uint32_t(out_cnt); }
+      }
+    }
+  }
+  for (; i < end_i; i++) {
+    const uint16_t* tri = reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8);
+    const int16_t* pl = reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10);
+    if (sphere_tri_hit_core(cx, cy, cz, r, verts, tri, pl)) {
+      out_arr[out_cnt++] = i;
+      if (out_cnt >= 0x257) break;
+    }
+  }
+  memcpy(base + orig_esp + 0x44, &out_cnt, 4);
+  return uint32_t(out_cnt);
+}
+
+static uint32_t ft_SphereTriLoopBoolRange(Ctx* c, uint8_t* base) {
+  int32_t start_i = int32_t(ft_arg(c, base, 0));
+  uint32_t node_p = ft_arg(c, base, 1);
+  uint32_t orig_esp = c->r[4] + 12;
+  int16_t end_i; memcpy(&end_i, base + node_p + 0x1a, 2);
+  if (start_i > end_i) return 0u;
+  uint32_t tris_p, planes_p, verts_p;
+  memcpy(&tris_p,   base + orig_esp + 0x18, 4);
+  memcpy(&planes_p, base + orig_esp + 0x1c, 4);
+  memcpy(&verts_p,  base + orig_esp + 0x20, 4);
+  const float* sp = reinterpret_cast<const float*>(base + orig_esp + 0x28);
+  float cx = sp[0], cy = sp[1], cz = sp[2], r = sp[3];
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  float cxs = cx * kInv4096, cys = cy * kInv4096, czs = cz * kInv4096;
+  const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
+  const uint8_t* tris = base + tris_p;
+  const uint8_t* planes = base + planes_p;
+  int32_t i = start_i;
+  for (; i + 4 <= end_i + 1; i += 4) {
+    uint32_t mask = sphere_plane_mask4(cxs, cys, czs, r, planes + uint32_t(i) * 10);
+    while (mask) {
+      int k = __builtin_ctz(mask); mask &= mask - 1;
+      int32_t idx = i + k;
+      if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10)))
+        return 1u;
+    }
+  }
+  for (; i <= end_i; i++) {
+    if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10)))
+      return 1u;
+  }
+  return 0u;
+}
+
+static uint32_t ft_SphereTriLoopBoolAll(Ctx* c, uint8_t* base) {
+  uint32_t planes_p = ft_arg(c, base, 0);
+  uint32_t tris_p   = ft_arg(c, base, 1);
+  uint32_t verts_p  = ft_arg(c, base, 2);
+  int32_t cnt       = int32_t(ft_arg(c, base, 3));
+  uint32_t orig_esp = c->r[4] + 20;
+  if (cnt <= 0) return 0u;
+  const float* sp = reinterpret_cast<const float*>(base + orig_esp + 0x28);
+  float cx = sp[0], cy = sp[1], cz = sp[2], r = sp[3];
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  float cxs = cx * kInv4096, cys = cy * kInv4096, czs = cz * kInv4096;
+  const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
+  const uint8_t* tris = base + tris_p;
+  const uint8_t* planes = base + planes_p;
+  int32_t i = 0;
+  for (; i + 4 <= cnt; i += 4) {
+    uint32_t mask = sphere_plane_mask4(cxs, cys, czs, r, planes + uint32_t(i) * 10);
+    while (mask) {
+      int k = __builtin_ctz(mask); mask &= mask - 1;
+      int32_t idx = i + k;
+      if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10)))
+        return 1u;
+    }
+  }
+  for (; i < cnt; i++) {
+    if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10)))
+      return 1u;
+  }
+  return 0u;
+}
+
 static uint32_t ft_TestLineTriangle(Ctx* c, uint8_t* base) {
   uint32_t line_p  = ft_arg(c, base, 0);
   uint32_t verts_p = ft_arg(c, base, 1);
@@ -1691,6 +2064,96 @@ void apply_guest_patches(Runtime& rt) {
         mr[0] = 0xe9; int32_t rj = int32_t(t - (rh.va + 5)); memcpy(mr + 1, &rj, 4);
       } else {
         fprintf(stderr, "[patch] %s intrinsic: bytes differ, not applied\n", rh.name);
+      }
+    }
+    // Whole-loop collision accelerators (bypass per-triangle JIT->thunk overhead in CCollision).
+    auto install_stub = [&](uint32_t va, const char* name, FastThunkFn fn, const uint8_t* pat, size_t plen, auto emit) {
+      uint8_t* m = rt.g.ptr(va);
+      if (memcmp(m, pat, plen)) { fprintf(stderr, "[patch] %s intrinsic: bytes differ, not applied\n", name); return; }
+      uint32_t cur = rt.g.heap_alloc(0x40);
+      if (!cur) return;
+      uint32_t t = rt.make_thunk("saif", name);
+      rt.register_fast_thunk(t, fn, 0);
+      uint8_t* s = rt.g.ptr(cur);
+      emit(s, cur, t);
+      m[0] = 0xe9; int32_t rj = int32_t(cur - (va + 5)); memcpy(m + 1, &rj, 4);
+      for (size_t i = 5; i < plen; i++) m[i] = 0x90;
+    };
+    install_stub(0x73f820u, "LineTriLoop", ft_LineTriLoop,
+      (const uint8_t*)"\x0f\xbf\x7c\x24\x14\x8b\x4e\x18", 8,
+      [](uint8_t* s, uint32_t cur, uint32_t t) {
+        // push esi; call t; add esp,4; test eax,eax; jne 0x73f879; jmp 0x73f8ae
+        s[0] = 0x56;
+        s[1] = 0xe8; int32_t r0 = int32_t(t - (cur + 6)); memcpy(s + 2, &r0, 4);
+        s[6] = 0x83; s[7] = 0xc4; s[8] = 0x04;
+        s[9] = 0x85; s[10] = 0xc0;
+        s[11] = 0x0f; s[12] = 0x85; int32_t r1 = int32_t(0x73f879u - (cur + 17)); memcpy(s + 13, &r1, 4);
+        s[17] = 0xe9; int32_t r2 = int32_t(0x73f8aeu - (cur + 22)); memcpy(s + 18, &r2, 4);
+      });
+    install_stub(0x418bc4u, "SphereTriLoopRange", ft_SphereTriLoopRange,
+      (const uint8_t*)"\x0f\xbf\x77\x18\x0f\xbf\x47\x1a", 8,
+      [](uint8_t* s, uint32_t cur, uint32_t t) {
+        // push ebx; push edi; call t; add esp,8; jmp 0x418c1a
+        s[0] = 0x53; s[1] = 0x57;
+        s[2] = 0xe8; int32_t r0 = int32_t(t - (cur + 7)); memcpy(s + 3, &r0, 4);
+        s[7] = 0x83; s[8] = 0xc4; s[9] = 0x08;
+        s[10] = 0xe9; int32_t r1 = int32_t(0x418c1au - (cur + 15)); memcpy(s + 11, &r1, 4);
+      });
+    install_stub(0x418c40u, "SphereTriLoopAll", ft_SphereTriLoopAll,
+      (const uint8_t*)"\x33\xff\x8b\x4b\x1c\x8b\x53\x18", 8,
+      [](uint8_t* s, uint32_t cur, uint32_t t) {
+        // push ebx; push esi; call t; add esp,8; mov ebp,eax; mov edi,[esp+0x4c]; jmp 0x418c88
+        s[0] = 0x53; s[1] = 0x56;
+        s[2] = 0xe8; int32_t r0 = int32_t(t - (cur + 7)); memcpy(s + 3, &r0, 4);
+        s[7] = 0x83; s[8] = 0xc4; s[9] = 0x08;
+        s[10] = 0x89; s[11] = 0xc5;
+        s[12] = 0x8b; s[13] = 0x7c; s[14] = 0x24; s[15] = 0x4c;
+        s[16] = 0xe9; int32_t r1 = int32_t(0x418c88u - (cur + 21)); memcpy(s + 17, &r1, 4);
+      });
+    install_stub(0x41a76bu, "SphereTriLoopBoolRange", ft_SphereTriLoopBoolRange,
+      (const uint8_t*)"\x8b\x54\x24\x18\x8b\x4c\x24\x1c", 8,
+      [](uint8_t* s, uint32_t cur, uint32_t t) {
+        // push edi; push esi; call t; add esp,8; test eax,eax; jne 0x41a72e; jmp 0x41a7a7
+        s[0] = 0x57; s[1] = 0x56;
+        s[2] = 0xe8; int32_t r0 = int32_t(t - (cur + 7)); memcpy(s + 3, &r0, 4);
+        s[7] = 0x83; s[8] = 0xc4; s[9] = 0x08;
+        s[10] = 0x85; s[11] = 0xc0;
+        s[12] = 0x0f; s[13] = 0x85; int32_t r1 = int32_t(0x41a72eu - (cur + 18)); memcpy(s + 14, &r1, 4);
+        s[18] = 0xe9; int32_t r2 = int32_t(0x41a7a7u - (cur + 23)); memcpy(s + 19, &r2, 4);
+      });
+    install_stub(0x41a7c4u, "SphereTriLoopBoolAll", ft_SphereTriLoopBoolAll,
+      (const uint8_t*)"\x0f\xbf\xf0\x4e\x78\x2c\x8d\x14", 8,
+      [](uint8_t* s, uint32_t cur, uint32_t t) {
+        // movsx eax,ax; push eax; push ebp; push ecx; push edi; call t; add esp,16; test eax,eax; jne 0x41a72e; jmp 0x41a7f6
+        s[0] = 0x0f; s[1] = 0xbf; s[2] = 0xc0;
+        s[3] = 0x50; s[4] = 0x55; s[5] = 0x51; s[6] = 0x57;
+        s[7] = 0xe8; int32_t r0 = int32_t(t - (cur + 12)); memcpy(s + 8, &r0, 4);
+        s[12] = 0x83; s[13] = 0xc4; s[14] = 0x10;
+        s[15] = 0x85; s[16] = 0xc0;
+        s[17] = 0x0f; s[18] = 0x85; int32_t r1 = int32_t(0x41a72eu - (cur + 23)); memcpy(s + 19, &r1, 4);
+        s[23] = 0xe9; int32_t r2 = int32_t(0x41a7f6u - (cur + 28)); memcpy(s + 24, &r2, 4);
+      });
+    install_stub(0x1564e08u, "HoodlumLineTriLoop", ft_HoodlumLineTriLoop,
+      (const uint8_t*)"\x8a\x44\x24\x54\x84\xc0\x74\x17", 8,
+      [](uint8_t* s, uint32_t cur, uint32_t t) {
+        // push esi; push edi; call t; add esp,8; test eax,eax; jne 0x1564e7d; jmp 0x1564e74
+        s[0] = 0x56; s[1] = 0x57;
+        s[2] = 0xe8; int32_t r0 = int32_t(t - (cur + 7)); memcpy(s + 3, &r0, 4);
+        s[7] = 0x83; s[8] = 0xc4; s[9] = 0x08;
+        s[10] = 0x85; s[11] = 0xc0;
+        s[12] = 0x0f; s[13] = 0x85; int32_t r1 = int32_t(0x1564e7du - (cur + 18)); memcpy(s + 14, &r1, 4);
+        s[18] = 0xe9; int32_t r2 = int32_t(0x1564e74u - (cur + 23)); memcpy(s + 19, &r2, 4);
+      });
+    {
+      static const uint8_t tsb_pat[] = {0x8b, 0x4c, 0x24, 0x04, 0xd9, 0x01, 0x8b, 0x54, 0x24, 0x08};
+      uint8_t* m = rt.g.ptr(0x4120c0u);
+      if (!memcmp(m, tsb_pat, sizeof tsb_pat)) {
+        uint32_t t = rt.make_thunk("saif", "TestSphereBox");
+        rt.register_fast_thunk(t, ft_TestSphereBox, 0);
+        m[0] = 0xe9; int32_t rj = int32_t(t - (0x4120c0u + 5)); memcpy(m + 1, &rj, 4);
+        memset(m + 5, 0x90, 5);
+      } else {
+        fprintf(stderr, "[patch] TestSphereBox intrinsic: bytes differ, not applied\n");
       }
     }
   }

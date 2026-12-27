@@ -841,6 +841,9 @@ struct MetalGfx : Gfx {
     uint64_t vu_gen = 0, svu_gen = 0, fu_gen = 0, rs_gen = 0, pso_fu_gen = 0, pso_rs_gen = 0, smp_ss_gen = 0; bool vu_xform = false, rs_xform = false; uint32_t svu_w = 0, svu_h = 0; uint8_t fu_has_mask = 0, pso_has_mask = 0;
     id<MTLBuffer> vbuf = nil; size_t voff = ~size_t(0);
     id<MTLTexture> tex[4] = {nil, nil, nil, nil};
+    uint64_t smp_gen[4] = {};
+    uint64_t vu_sent = 0, vu_skip = 0, svu_sent = 0, svu_skip = 0, merge_ok = 0, draw_idx_total = 0;
+    id<MTLBuffer> last_ib = nil; size_t last_ioff_end = 0; int32_t last_base_vtx = 0; uint32_t last_mp = 0; bool last_idx32 = false;
     id<MTLSamplerState> smp[4] = {nil, nil, nil, nil}; uint32_t smp_key[4] = {};
   } ec;
 
@@ -1234,6 +1237,8 @@ struct MetalGfx : Gfx {
     enc = [cb renderCommandEncoderWithDescriptor:rp];
     ec.valid = false;
     ec.raw_const_bound = false;
+    for (int s = 0; s < 4; s++) ec.smp_gen[s] = 0;
+    ec.last_ib = nil;
     return enc;
   }
 
@@ -1519,23 +1524,31 @@ struct MetalGfx : Gfx {
 
   void fill_dvu(const D3DState& st, const Layout& l, HDrawVU& u) {
     if (l.transformed) {
+      memset(&u, 0, sizeof(u.world) + sizeof(u.tex));
       u.flags[0] = 1;
+      u.tc[0][0] = st.tss[0][11] & 0xffff;
+      u.tc[1][0] = st.tss[1][11] & 0xffff;
       return;
     }
     memcpy(u.world, st.world[0], 64);
-    for (int i = 0; i < 4; i++) memcpy(u.tex[i], st.tex[i], 64);
-    memcpy(u.mat_diff, st.material.diffuse, 16); memcpy(u.mat_amb, st.material.ambient, 16);
-    memcpy(u.mat_spec, st.material.specular, 16); memcpy(u.mat_emis, st.material.emissive, 16);
-    u.mat_misc[0] = st.material.power; u.mat_misc[1] = u.mat_misc[2] = u.mat_misc[3] = 0;
-    u.flags[0] = (st.rs[137] ? 2 : 0) | (st.rs[141] ? 4 : 0) | (st.rs[29] ? 8 : 0) | (st.rs[142] ? 32 : 0) |
-                 (st.rs[145] & 3) << 8 | (st.rs[146] & 3) << 10 | (st.rs[147] & 3) << 12 | (st.rs[148] & 3) << 14;
-    u.flags[1] = u.flags[2] = u.flags[3] = 0;
     for (int s = 0; s < 4; s++) {
       uint32_t idx = st.tss[s][11], flags = st.tss[s][24];
       u.tc[s][0] = idx & 0xffff;
       u.tc[s][1] = (idx >> 16) & 3;
       u.tc[s][2] = flags & 7;
       u.tc[s][3] = (flags & 256) ? 1 : 0;
+      if (u.tc[s][2]) memcpy(u.tex[s], st.tex[s], 64);
+      else memset(u.tex[s], 0, 64);
+    }
+    u.flags[0] = (st.rs[137] ? 2 : 0) | (st.rs[141] ? 4 : 0) | (st.rs[29] ? 8 : 0) | (st.rs[142] ? 32 : 0) |
+                 (st.rs[145] & 3) << 8 | (st.rs[146] & 3) << 10 | (st.rs[147] & 3) << 12 | (st.rs[148] & 3) << 14;
+    u.flags[1] = u.flags[2] = u.flags[3] = 0;
+    if (st.rs[137]) {
+      memcpy(u.mat_diff, st.material.diffuse, 16); memcpy(u.mat_amb, st.material.ambient, 16);
+      memcpy(u.mat_spec, st.material.specular, 16); memcpy(u.mat_emis, st.material.emissive, 16);
+      u.mat_misc[0] = st.material.power; u.mat_misc[1] = u.mat_misc[2] = u.mat_misc[3] = 0;
+    } else {
+      memset(u.mat_diff, 0, 80);
     }
   }
 
@@ -2364,17 +2377,16 @@ struct MetalGfx : Gfx {
           C.fu_gen = st.fu_gen; C.fu_has_mask = has_mask;
           if (!C.have_fu || memcmp(&fu, &C.fu, sizeof fu)) { C.fu = fu; C.have_fu = true; eimp.setFBytes(e, @selector(setFragmentBytes:length:atIndex:), &fu, sizeof fu, 1); }
         }
-        bool check_smp = (C.smp_ss_gen != st.ss_gen) || !C.smp[0];
-        int lim = check_smp ? 4 : nstages;
+        int lim = st.ps ? 4 : std::max(nstages, 1);
         for (int s = 0; s < lim; s++) {
           __unsafe_unretained id<MTLTexture> t = tex[s] ? tex[s] : white;
           if (t != C.tex[s]) { C.tex[s] = t; eimp.setFTex(e, @selector(setFragmentTexture:atIndex:), t, s); }
-          if (check_smp) {
+          if (C.smp_gen[s] != st.ss_gen || !C.smp[s]) {
+            C.smp_gen[s] = st.ss_gen;
             uint32_t skey = samplerkey(st, s);
             if (skey != C.smp_key[s] || !C.smp[s]) { C.smp[s] = get_sampler(st, s); C.smp_key[s] = skey; eimp.setFSmp(e, @selector(setFragmentSamplerState:atIndex:), C.smp[s], s); }
           }
         }
-        if (check_smp) C.smp_ss_gen = st.ss_gen;
       }
       if (indexed_draw) eimp.drawIdx(e, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:), mp, draw_count, idx32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, ibuf, ioff, 1, base_vtx, 0);
       else eimp.drawPrim(e, @selector(drawPrimitives:vertexStart:vertexCount:), mp, dc.indexed ? 0 : (stat ? dc.base_vertex : 0), draw_count);
@@ -2542,6 +2554,11 @@ struct MetalGfx : Gfx {
         fprintf(stderr, "[metal-upd] full=%llu part=%llu cow=%llu\n", (unsigned long long)n_full, (unsigned long long)n_part, (unsigned long long)n_cow);
         fprintf(stderr, "[metal-sf] pre=%llu vbchurn=%llu ibchurn=%llu nv4=%llu rebuilddyn=%llu bounds/ib=%llu nonidx=%llu\n", (unsigned long long)sf[0], (unsigned long long)sf[1], (unsigned long long)sf[2], (unsigned long long)sf[3], (unsigned long long)sf[4], (unsigned long long)sf[5], (unsigned long long)sf[6]);
         fprintf(stderr, "[metal-draws] static=%llu dyn=%llu (up=%llu) dyn_verts=%llu\n", (unsigned long long)n_static, (unsigned long long)n_dyn, (unsigned long long)n_dyn_up, (unsigned long long)n_dyn_verts);
+        fprintf(stderr, "[metal-agx] vu_sent=%llu vu_skip=%llu svu_sent=%llu svu_skip=%llu merge_ok=%llu/%llu\n",
+                (unsigned long long)ec.vu_sent, (unsigned long long)ec.vu_skip,
+                (unsigned long long)ec.svu_sent, (unsigned long long)ec.svu_skip,
+                (unsigned long long)ec.merge_ok, (unsigned long long)ec.draw_idx_total);
+        ec.vu_sent = ec.vu_skip = ec.svu_sent = ec.svu_skip = ec.merge_ok = ec.draw_idx_total = 0;
         fprintf(stderr, "[metal] t=%.1fs frame %llu drawn=%llu skipped: rt=%llu shader=%llu other=%llu (nolayout=%llu novb=%llu nostride=%llu noib=%llu prim=%llu oob=%llu)\n", double(clock()) / CLOCKS_PER_SEC * 0 + double(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() % 100000000) / 1000.0, (unsigned long long)frames, (unsigned long long)drawn,
                 (unsigned long long)skipped_rt, (unsigned long long)skipped_shader, (unsigned long long)skipped_other, (unsigned long long)why[0], (unsigned long long)why[1], (unsigned long long)why[2], (unsigned long long)why[3], (unsigned long long)why[4], (unsigned long long)why[5]);
       }

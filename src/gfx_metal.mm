@@ -138,6 +138,113 @@ vertex VOut fvs(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], const
 vertex VOut fvs_2s(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant DrawVU& u [[buffer(1)]], constant SceneVU& su [[buffer(2)]]) { return shade_vs<2>(vid, v, u, su); }
 vertex VOut fvs_1s(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant DrawVU& u [[buffer(1)]], constant SceneVU& su [[buffer(2)]]) { return shade_vs<1>(vid, v, u, su); }
 
+struct RawVIn {
+  float3 pos  [[attribute(0)]];
+  float3 nrm  [[attribute(1)]];
+  float4 col  [[attribute(2)]];
+  float4 spec [[attribute(3)]];
+  float2 uv0  [[attribute(4)]];
+  float2 uv1  [[attribute(5)]];
+};
+
+template<int Stages>
+inline VOut shade_vs_raw(RawVIn in, constant DrawVU& u, constant SceneVU& su) {
+  VOut o;
+  float4 vcol = in.col, vspec = in.spec;
+  float4 uvs[4] = {float4(in.uv0, 0, 1), float4(in.uv1, 0, 1), float4(0, 0, 0, 1), float4(0, 0, 0, 1)};
+  float4 uvo[4] = {float4(0, 0, 0, 1), float4(0, 0, 0, 1), float4(0, 0, 0, 1), float4(0, 0, 0, 1)};
+  o.fog = 1.0;
+  float4 pv = su.view * (u.world * float4(in.pos, 1.0));
+  o.pos = su.proj * pv;
+  float3 n = (su.view * (u.world * float4(in.nrm, 0.0))).xyz;
+  float nl = length(n); n = nl > 0.0 ? n / nl : n;
+  if (u.flags.x & 2) {
+    bool cv = (u.flags.x & 4) != 0;
+    float4 md = cv ? pick((u.flags.x >> 8) & 3, u.mat_diff, vcol, vspec) : u.mat_diff;
+    float4 ms = cv ? pick((u.flags.x >> 10) & 3, u.mat_spec, vcol, vspec) : u.mat_spec;
+    float4 ma = cv ? pick((u.flags.x >> 12) & 3, u.mat_amb, vcol, vspec) : u.mat_amb;
+    float4 me = cv ? pick((u.flags.x >> 14) & 3, u.mat_emis, vcol, vspec) : u.mat_emis;
+    float3 dsum = 0, asum = 0, ssum = 0;
+    for (int i = 0; i < 8; i++) {
+      Light L = su.lights[i];
+      uint type = uint(L.pos.w);
+      if (type == 0) continue;
+      float3 ldir; float att = 1.0;
+      if (type == 3) ldir = normalize(-L.dir.xyz);
+      else {
+        float3 d = L.pos.xyz - pv.xyz;
+        float dist = length(d);
+        if (L.dir.w > 0.0 && dist > L.dir.w) continue;
+        ldir = d / max(dist, 1e-6);
+        att = 1.0 / max(L.att.x + L.att.y * dist + L.att.z * dist * dist, 1e-6);
+        if (type == 2) {
+          float rho = dot(-ldir, normalize(L.dir.xyz));
+          if (rho <= L.spot.y) att = 0.0;
+          else if (rho < L.spot.x) att *= pow((rho - L.spot.y) / (L.spot.x - L.spot.y), L.att.w);
+        }
+      }
+      float ndl = max(dot(n, ldir), 0.0);
+      asum += att * L.ambient.rgb;
+      dsum += att * ndl * L.diffuse.rgb;
+      if ((u.flags.x & 8) && ndl > 0.0) {
+        float3 eye = (u.flags.x & 32) ? normalize(-pv.xyz) : float3(0, 0, 1);
+        float3 h = normalize(ldir + eye);
+        ssum += att * pow(max(dot(n, h), 0.0), u.mat_misc.x) * L.specular.rgb;
+      }
+    }
+    o.color = float4(saturate(me.rgb + ma.rgb * (su.amb.rgb + asum) + md.rgb * dsum), md.a);
+    o.spec = float4(saturate(ms.rgb * ssum), 0.0);
+  } else { o.color = vcol; o.spec = vspec; }
+  float3 e = normalize(pv.xyz);
+  float3 refl = e - 2.0 * dot(e, n) * n;
+  for (int s = 0; s < Stages; s++) {
+    uint gen = u.tc[s].y, cnt = u.tc[s].z;
+    float4 c;
+    if (gen == 0) c = float4(uvs[min(u.tc[s].x & 0xffffu, 3u)].xy, 1.0, 0.0);
+    else if (gen == 1) c = float4(n, 1.0);
+    else if (gen == 2) c = float4(pv.xyz, 1.0);
+    else c = float4(refl, 1.0);
+    if (cnt == 0) uvo[s] = float4(c.xy, 0, 1);
+    else {
+      float4 t = u.tex[s] * c;
+      float q = u.tc[s].w ? (cnt == 2 ? t.y : cnt == 3 ? t.z : t.w) : 1.0;
+      uvo[s] = float4(t.x, t.y, 0, q);
+    }
+  }
+  if (su.fog.w > 0.0) {
+    float d = abs(pv.z); uint m = uint(su.fog.w); float f = 1.0;
+    if (m == 3) f = (su.fog.y - d) / (su.fog.y - su.fog.x);
+    else if (m == 1) f = exp(-d * su.fog.z);
+    else if (m == 2) f = exp(-(d * su.fog.z) * (d * su.fog.z));
+    o.fog = clamp(f, 0.0, 1.0);
+  }
+  o.uv0 = uvo[0]; o.uv1 = uvo[1]; o.uv2 = uvo[2]; o.uv3 = uvo[3];
+  return o;
+}
+
+vertex VOut fvs_raw(RawVIn in [[stage_in]], constant DrawVU& u [[buffer(1)]], constant SceneVU& su [[buffer(2)]]) { return shade_vs_raw<4>(in, u, su); }
+vertex VOut fvs_2s_raw(RawVIn in [[stage_in]], constant DrawVU& u [[buffer(1)]], constant SceneVU& su [[buffer(2)]]) { return shade_vs_raw<2>(in, u, su); }
+vertex VOut fvs_1s_raw(RawVIn in [[stage_in]], constant DrawVU& u [[buffer(1)]], constant SceneVU& su [[buffer(2)]]) { return shade_vs_raw<1>(in, u, su); }
+
+struct RawVIn4 {
+  float4 pos  [[attribute(0)]];
+  float4 col  [[attribute(2)]];
+  float4 spec [[attribute(3)]];
+  float2 uv0  [[attribute(4)]];
+  float2 uv1  [[attribute(5)]];
+};
+vertex VOut fvs_xf_raw(RawVIn4 in [[stage_in]], constant DrawVU& u [[buffer(1)]], constant SceneVU& su [[buffer(2)]]) {
+  VOut o;
+  o.pos = float4(in.pos.x / su.vp.x * 2.0 - 1.0, 1.0 - in.pos.y / su.vp.y * 2.0, clamp(in.pos.z, 0.0, 1.0), 1.0);
+  o.color = in.col; o.spec = in.spec; o.fog = 1.0;
+  float4 uvs[4] = {float4(in.uv0, 0, 1), float4(in.uv1, 0, 1), float4(0, 0, 0, 1), float4(0, 0, 0, 1)};
+  o.uv0 = uvs[min(u.tc[0].x & 0xffffu, 3u)];
+  o.uv1 = uvs[min(u.tc[1].x & 0xffffu, 3u)];
+  o.uv2 = uvs[min(u.tc[2].x & 0xffffu, 3u)];
+  o.uv3 = uvs[min(u.tc[3].x & 0xffffu, 3u)];
+  return o;
+}
+
 struct FU {
   float4 tfactor, fogcolor, params;  // params: x alpha ref, y alpha func (1..8), z fog enable, w specular enable
   uint4 st[12];                      // per stage: {colorop, carg0, carg1, carg2}, {alphaop, aarg0, aarg1, aarg2}, {resultarg, hasTexture}
@@ -725,8 +832,8 @@ struct MetalGfx : Gfx {
 
   // Last state issued on the current encoder (reset whenever a new encoder is started in pass()).
   struct EncCache {
-    bool valid = false, have_misc = false, have_vu = false, have_svu = false, have_fu = false;
-    id<MTLRenderPipelineState> pso = nil; uint64_t pso_key = 0;
+    bool valid = false, have_misc = false, have_vu = false, have_svu = false, have_fu = false, raw_const_bound = false;
+    id<MTLRenderPipelineState> pso = nil; uint64_t pso_key = 0; uint16_t pso_raw_lid = 0;
     id<MTLDepthStencilState> dss = nil; std::array<uint32_t, 16> dss_key{};
     uint32_t stencil_ref = 0, cull = 0, fill = 0, bias[2] = {};
     MTLViewport vp{}; MTLScissorRect sc{};
@@ -784,6 +891,28 @@ struct MetalGfx : Gfx {
   // Static pre-expanded index buffer for non-indexed D3DPT_TRIANGLEFAN draws (kills ~20% dynamic-path churn in crowds).
   static constexpr uint32_t kFanMaxPrims = 256;
   id<MTLBuffer> fan_ib = nil;
+  id<MTLBuffer> raw_const_buf = nil;
+  struct RawLayoutKey {
+    uint16_t stride, pos_off, nrm_off, col_off, spec_off, uv0_off, uv1_off;
+    uint8_t flags;   // bit0 nrm, bit1 col, bit2 spec, bit3 uv0, bit4 uv1
+    bool operator==(const RawLayoutKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
+  };
+  struct RawLayoutHash {
+    size_t operator()(const RawLayoutKey& k) const {
+      uint64_t a = 0, b = 0;
+      memcpy(&a, &k, 8); memcpy(&b, (const uint8_t*)&k + 8, 8);
+      return size_t((a * 1099511628211ull) ^ (b * 1469598103934665603ull));
+    }
+  };
+  std::unordered_map<RawLayoutKey, uint16_t, RawLayoutHash> raw_lids;
+  std::unordered_map<uint64_t, id<MTLRenderPipelineState>> raw_psos;
+  uint16_t intern_raw_layout(const RawLayoutKey& rk) {
+    auto it = raw_lids.find(rk);
+    if (it != raw_lids.end()) return it->second;
+    uint16_t id = uint16_t(raw_lids.size() + 1);
+    raw_lids[rk] = id;
+    return id;
+  }
   // per-frame vertex/uniform ring (triple buffered)
   static constexpr size_t kPool = 32u << 20;
   id<MTLBuffer> pool[3] = {nil, nil, nil};
@@ -994,6 +1123,8 @@ struct MetalGfx : Gfx {
       }
       fan_ib = [dev newBufferWithLength:kFanMaxPrims * 3 * sizeof(uint16_t) options:MTLResourceStorageModeShared];
       uint16_t* fi = (uint16_t*)fan_ib.contents;
+      static const float kRawConst[8] = {0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f};
+      raw_const_buf = [dev newBufferWithBytes:kRawConst length:sizeof kRawConst options:MTLResourceStorageModeShared];
       for (uint32_t i = 0; i < kFanMaxPrims; i++) { fi[i * 3] = 0; fi[i * 3 + 1] = uint16_t(i + 1); fi[i * 3 + 2] = uint16_t(i + 2); }
       fprintf(stderr, "[metal] device %s\n", dev.name.UTF8String);
     }
@@ -1102,6 +1233,7 @@ struct MetalGfx : Gfx {
     pend_clear_c = pend_clear_d = false;
     enc = [cb renderCommandEncoderWithDescriptor:rp];
     ec.valid = false;
+    ec.raw_const_bound = false;
     return enc;
   }
 
@@ -1298,6 +1430,68 @@ struct MetalGfx : Gfx {
     id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!p) fprintf(stderr, "[metal] pso failed: %s\n", err.localizedDescription.UTF8String);
     psos[key] = p;
+    return p;
+  }
+
+  id<MTLRenderPipelineState> get_raw_pso(const D3DState& st, uint32_t v, const RawLayoutKey& rk, uint16_t raw_lid) {
+    uint64_t key = psokey(st) | (uint64_t(v) << 59) | (uint64_t(raw_lid) << 44) | (1ull << 62);
+    auto it = raw_psos.find(key);
+    if (it != raw_psos.end()) return it->second;
+    bool blend = st.rs[27]; uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
+    if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }
+    static NSString* const kVertNames[8] = {
+      @"fvs_raw", @"fvs_raw",
+      @"fvs_1s_raw", @"fvs_1s_raw",
+      @"fvs_1s_raw", @"fvs_1s_raw",
+      @"fvs_2s_raw", @"fvs_2s_raw",
+    };
+    static NSString* const kFragNames[8] = {
+      @"ffs", @"ffs_no_alpha_test",
+      @"ffs_1s_at", @"ffs_1s_opaque",
+      @"ffs_1s_mod_at", @"ffs_1s_mod_opaque",
+      @"ffs_2s_at", @"ffs_2s_opaque",
+    };
+    MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:(rk.flags & 32) ? @"fvs_xf_raw" : kVertNames[v & 7]];
+    pd.fragmentFunction = [lib newFunctionWithName:kFragNames[v & 7]];
+    MTLVertexDescriptor* vd = [MTLVertexDescriptor vertexDescriptor];
+    vd.layouts[0].stride = rk.stride;
+    vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    vd.layouts[3].stride = 32;
+    vd.layouts[3].stepFunction = MTLVertexStepFunctionConstant;
+    vd.layouts[3].stepRate = 0;
+    auto set_attr = [&](int idx, bool present, MTLVertexFormat fmt, NSUInteger off, MTLVertexFormat def_fmt, NSUInteger def_off) {
+      vd.attributes[idx].format = present ? fmt : def_fmt;
+      vd.attributes[idx].offset = present ? off : def_off;
+      vd.attributes[idx].bufferIndex = present ? 0 : 3;
+    };
+    set_attr(0, true,              (rk.flags & 32) ? MTLVertexFormatFloat4 : MTLVertexFormatFloat3, rk.pos_off, MTLVertexFormatFloat3, 0);
+    set_attr(1, !(rk.flags & 32) && (rk.flags & 1)!=0, MTLVertexFormatFloat3, rk.nrm_off, MTLVertexFormatFloat3, 0);
+    set_attr(2, (rk.flags & 2)!=0, MTLVertexFormatUChar4Normalized_BGRA,   rk.col_off,  MTLVertexFormatFloat4, 16);
+    set_attr(3, (rk.flags & 4)!=0, MTLVertexFormatUChar4Normalized_BGRA,   rk.spec_off, MTLVertexFormatFloat4, 0);
+    set_attr(4, (rk.flags & 8)!=0, MTLVertexFormatFloat2,                  rk.uv0_off,  MTLVertexFormatFloat2, 0);
+    set_attr(5, (rk.flags &16)!=0, MTLVertexFormatFloat2,                  rk.uv1_off,  MTLVertexFormatFloat2, 0);
+    pd.vertexDescriptor = vd;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    MTLColorWriteMask cw = 0;
+    if (mask & 1) cw |= MTLColorWriteMaskRed;
+    if (mask & 2) cw |= MTLColorWriteMaskGreen;
+    if (mask & 4) cw |= MTLColorWriteMaskBlue;
+    if (mask & 8) cw |= MTLColorWriteMaskAlpha;
+    pd.colorAttachments[0].writeMask = cw;
+    if (blend) {
+      auto* c = pd.colorAttachments[0];
+      c.blendingEnabled = YES;
+      c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = blend_factor(sb);
+      c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = blend_factor(db);
+      c.rgbBlendOperation = c.alphaBlendOperation = blend_op(op);
+    }
+    NSError* err = nil;
+    id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!p) fprintf(stderr, "[metal] raw pso failed: %s\n", err.localizedDescription.UTF8String);
+    raw_psos[key] = p;
     return p;
   }
 
@@ -1518,6 +1712,35 @@ struct MetalGfx : Gfx {
     for (int s = 0; s < 4; s++) { ec.tex[s] = nil; ec.smp[s] = nil; }
   }
 
+  std::vector<RawBuf> raw_ff_vb;
+  id<MTLBuffer> raw_buffer_vec(Runtime& rt, std::vector<RawBuf>& m, uint32_t oid) {
+    D3DObj& o = d3d_obj(oid);
+    if (oid >= m.size()) m.resize(size_t(oid) + 1);
+    RawBuf& r = m[oid];
+    if (r.buf && r.ver == o.version && r.size == o.size) { r.last_use = cb_seq; return r.buf; }
+    uint32_t lo = 0, hi = o.size;
+    bool full = !r.buf || r.size != o.size || r.ver < o.log_floor;
+    if (!full) {
+      lo = ~0u; hi = 0;
+      for (auto& lr : o.lock_log) {
+        if (lr.ver <= r.ver) continue;
+        lo = std::min(lo, lr.lo);
+        hi = std::max(hi, std::min<uint32_t>(lr.hi, o.size));
+      }
+      if (lo == ~0u) lo = hi = 0;
+      else if (hi - lo > o.size / 2 && o.size > 4096) { full = true; lo = 0; hi = o.size; }
+    }
+    if (full && r.buf) o.churn++;
+    if (!r.buf || r.size != o.size || r.last_use > done_cb.load()) {
+      id<MTLBuffer> nb = [dev newBufferWithLength:std::max<uint32_t>(o.size, 16) options:MTLResourceStorageModeShared];
+      if (r.buf && r.size == o.size && !full) memcpy(nb.contents, r.buf.contents, o.size);
+      else { lo = 0; hi = o.size; }
+      r.buf = nb;
+    }
+    if (hi > lo) memcpy((uint8_t*)r.buf.contents + lo, rt.g.ptr(o.data) + lo, hi - lo);
+    r.ver = o.version; r.size = o.size; r.last_use = cb_seq;
+    return r.buf;
+  }
   id<MTLBuffer> raw_buffer(Runtime& rt, std::unordered_map<uint32_t, RawBuf>& m, uint32_t oid) {
     D3DObj& o = d3d_obj(oid);
     RawBuf& r = m[oid];
@@ -1841,13 +2064,82 @@ struct MetalGfx : Gfx {
     // Static path: vertex buffers are converted once into a cached HVtx array and updated per locked range; the guest index buffer is mirrored
     // the same way and drawn from directly. Non-indexed triangle fans (<= kFanMaxPrims) reuse the prebuilt static fan_ib.
     const bool fan_fast = fan && !dc.indexed && n <= kFanMaxPrims && fan_ib != nil;
+    static const bool no_raw_ff = getenv("GTA_NO_RAW_FF") != nullptr;
+    const bool single_stream = (used != 0 && (used & (used - 1)) == 0);
+    const uint32_t s0 = single_stream ? __builtin_ctz(used) : 0;
+    const uint32_t raw_str = single_stream ? vstr[s0] : 0;
+    const uint32_t raw_soff = (!dc.up_vertices && single_stream) ? st.streams[s0].offset : 0;
+    const bool raw_ff = !no_raw_ff && raw_const_buf && !st.ps && single_stream &&
+      raw_str > 0 && raw_str <= 256 && (raw_str & 3) == 0 && (raw_soff & 3) == 0 &&
+      (l.transformed ? (l.pos.type == 3) : (l.pos.type == 2 || l.pos.type == 3)) && (l.pos.off & 3) == 0 &&
+      (l.nrm.type == 255 || ((l.nrm.type == 2 || l.nrm.type == 3) && (l.nrm.off & 3) == 0)) &&
+      (l.col.type == 255 || (l.col.type == 4 && (l.col.off & 3) == 0)) &&
+      (l.spec.type == 255 || (l.spec.type == 4 && (l.spec.off & 3) == 0)) &&
+      (l.uv[0].type == 255 || (l.uv[0].type == 1 && (l.uv[0].off & 3) == 0)) &&
+      (l.uv[1].type == 255 || (l.uv[1].type == 1 && (l.uv[1].off & 3) == 0)) &&
+      l.uv[2].type == 255 && l.uv[3].type == 255;
+    RawLayoutKey rk{};
+    uint16_t raw_lid = 0;
+    if (raw_ff) {
+      rk.stride = uint16_t(raw_str);
+      rk.pos_off = l.pos.off;
+      if (l.transformed) rk.flags |= 32;
+      if (!l.transformed && l.nrm.type != 255) { rk.flags |= 1; rk.nrm_off = l.nrm.off; }
+      if (l.col.type != 255) { rk.flags |= 2; rk.col_off = l.col.off; }
+      if (l.spec.type != 255) { rk.flags |= 4; rk.spec_off = l.spec.off; }
+      if (l.uv[0].type != 255) { rk.flags |= 8; rk.uv0_off = l.uv[0].off; }
+      if (l.uv[1].type != 255) { rk.flags |= 16; rk.uv1_off = l.uv[1].off; }
+      raw_lid = intern_raw_layout(rk);
+    }
     bool stat = !dc.up_vertices && (!fan || fan_fast) && dc.base_vertex >= 0;
     if (!stat) sf[0]++;
     if (stat) {
       for (uint32_t um = used; um && stat; um &= um - 1) { uint32_t s = __builtin_ctz(um); D3DObj& vb = d3d_obj(st.streams[s].vb); if (vb.dyn_locks || vb.churn >= 8) { stat = false; sf[1]++; } }
       if (ib && (ib->dyn_locks || ib->churn >= 8)) { stat = false; sf[2]++; }
     }
-    if (stat) {
+    if (stat && raw_ff) {
+      uint32_t vbid = st.streams[s0].vb;
+      id<MTLBuffer> rb = raw_buffer_vec(rt, raw_ff_vb, vbid);
+      bool ok;
+      if (dc.indexed) ok = dc.num_verts > 0 && uint64_t(dc.base_vertex) + dc.min_index + dc.num_verts <= vcnt[s0];
+      else ok = uint64_t(dc.base_vertex) + icount <= vcnt[s0];
+      if (ok && ib) {
+        if (st.index_buffer >= icache.size()) icache.resize(size_t(st.index_buffer) + 1);
+        IEntry& ie = icache[st.index_buffer];
+        const uint8_t* ip = (const uint8_t*)rt.g.ptr(ib->data);
+        const uint32_t isz = ib32 ? 4 : 2;
+        if (!ie.buf || ie.ver != ib->version) {
+          uint32_t ilo = 0, ihi = ib->size; bool ifull = !ie.buf || ie.ver < ib->log_floor;
+          if (!ifull) {
+            ilo = ~0u; ihi = 0;
+            for (auto& r : ib->lock_log) if (r.ver > ie.ver) { ilo = std::min(ilo, r.lo & ~(isz - 1)); ihi = std::max(ihi, std::min<uint32_t>(r.hi, ib->size)); }
+            if (ilo == ~0u) ilo = ihi = 0;
+            if (ihi - ilo > ib->size / 2 && ib->size > 4096) { ifull = true; ilo = 0; ihi = ib->size; }
+          }
+          if (ifull) { n_full++; if (ie.buf) d3d_obj(st.index_buffer).churn++; }
+          if (!ie.buf || ie.last_use > done_cb.load()) {
+            id<MTLBuffer> nb = [dev newBufferWithLength:ib->size options:MTLResourceStorageModeShared];
+            if (ie.buf && !ifull) { memcpy(nb.contents, ie.buf.contents, ib->size); n_cow++; }
+            else { ilo = 0; ihi = ib->size; ie.restart = false; }
+            ie.buf = nb;
+          }
+          if (ihi > ilo) {
+            memcpy((uint8_t*)ie.buf.contents + ilo, ip + ilo, ihi - ilo);
+            if (ib32) { for (uint32_t i = ilo / 4; i < ihi / 4; i++) if (((const uint32_t*)ip)[i] == 0xffffffffu) { ie.restart = true; break; } }
+            else for (uint32_t i = ilo / 2; i < ihi / 2; i++) if (((const uint16_t*)ip)[i] == 0xffff) { ie.restart = true; break; }
+          }
+          ie.ver = ib->version;
+        }
+        ie.last_use = cb_seq;
+        if ((strip && ie.restart) || uint64_t(dc.start_index + icount) * isz > ib->size) ok = false;
+        else { ibuf = ie.buf; ioff = size_t(dc.start_index) * isz; }
+      }
+      if (ok) {
+        vbuf = rb;
+        if (fan_fast) { ibuf = fan_ib; ioff = 0; idx32 = false; indexed_draw = true; draw_count = n * 3; base_vtx = int32_t(dc.base_vertex); voff = raw_soff; }
+        else { indexed_draw = dc.indexed; voff = raw_soff + (dc.indexed ? size_t(dc.base_vertex) * raw_str : 0); }
+      } else { stat = false; sf[5]++; if (!dc.indexed) sf[6]++; }
+    } else if (stat) {
       uint64_t key = last_lhash;
       uint32_t nv = 0, vbs[4] = {}, soff[4] = {}, sstr[4] = {}, count = ~0u;
       for (uint32_t um = used; um; um &= um - 1) {
@@ -1974,9 +2266,16 @@ struct MetalGfx : Gfx {
       }
       uint32_t nvert = hi - lo + 1; n_dyn_verts += nvert;
       void* vbuf_raw = nullptr; void* ibuf_raw = nullptr;
-      HVtx* outv = (HVtx*)ring_alloc_fast(size_t(nvert) * sizeof(HVtx), &vbuf_raw, &voff);
-      vbuf = (__bridge id<MTLBuffer>)vbuf_raw;
-      convert_vertices(l, vsrc, vstr, lo, nvert, outv);
+      if (raw_ff) {
+        size_t bytes = size_t(nvert) * raw_str;
+        uint8_t* outp = ring_alloc_fast(bytes, &vbuf_raw, &voff);
+        vbuf = (__bridge id<MTLBuffer>)vbuf_raw;
+        memcpy(outp, vsrc[s0] + size_t(lo) * raw_str, bytes);
+      } else {
+        HVtx* outv = (HVtx*)ring_alloc_fast(size_t(nvert) * sizeof(HVtx), &vbuf_raw, &voff);
+        vbuf = (__bridge id<MTLBuffer>)vbuf_raw;
+        convert_vertices(l, vsrc, vstr, lo, nvert, outv);
+      }
       if (dc.indexed && !fan) {   // indices are copied untouched; the base vertex shifts them onto the converted range
         indexed_draw = true;
         const uint8_t* isrc = dc.up_indices ? dc.up_indices : (const uint8_t*)rt.g.ptr(ib->data) + size_t(dc.start_index) * (ib32 ? 4 : 2);
@@ -2027,13 +2326,18 @@ struct MetalGfx : Gfx {
         if (pkey != C.pso_key || !C.pso) { C.pso = want_pso; C.pso_key = pkey; eimp.setPSO(e, @selector(setRenderPipelineState:), C.pso); }
         C.pso_fu_gen = 0;
       } else {
-        if (!C.pso || C.pso_fu_gen != st.fu_gen || C.pso_rs_gen != st.rs_gen || C.pso_has_mask != has_mask || (C.pso_key >> 63)) {
-          uint64_t pkey = fixed_function_psokey(st, has);
-          C.pso_fu_gen = st.fu_gen; C.pso_rs_gen = st.rs_gen; C.pso_has_mask = has_mask;
-          if (pkey != C.pso_key || !C.pso) { C.pso = get_pso(st, has); C.pso_key = pkey; eimp.setPSO(e, @selector(setRenderPipelineState:), C.pso); }
+        if (!C.pso || C.pso_fu_gen != st.fu_gen || C.pso_rs_gen != st.rs_gen || C.pso_has_mask != has_mask || C.pso_raw_lid != raw_lid || (C.pso_key >> 63)) {
+          uint32_t v = ffs_variant(st, has);
+          uint64_t pkey = raw_ff ? (psokey(st) | (uint64_t(v) << 59) | (uint64_t(raw_lid) << 44) | (1ull << 62)) : fixed_function_psokey(st, has);
+          C.pso_fu_gen = st.fu_gen; C.pso_rs_gen = st.rs_gen; C.pso_has_mask = has_mask; C.pso_raw_lid = raw_lid;
+          if (pkey != C.pso_key || !C.pso) { C.pso = raw_ff ? get_raw_pso(st, v, rk, raw_lid) : get_pso(st, has); C.pso_key = pkey; eimp.setPSO(e, @selector(setRenderPipelineState:), C.pso); }
         }
         g_ffs_cnt[(C.pso_key >> 59) & 7]++;
         if (st.rs[27]) g_blend_cnt++;
+      }
+      if (raw_ff && !C.raw_const_bound) {
+        C.raw_const_bound = true;
+        eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), raw_const_buf, 0, 3);
       }
       if (!C.have_svu || C.svu_gen != st.svu_gen || C.svu_w != w || C.svu_h != h) {
         if (!l.transformed || !C.have_svu || C.svu_w != w || C.svu_h != h) {

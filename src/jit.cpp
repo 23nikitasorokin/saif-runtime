@@ -2001,7 +2001,7 @@ Block* Jit::translate(uint32_t eip) {
   { auto idx = [&](uint32_t lo, uint32_t hi) { for (uint32_t k = lo >> 8; k <= (hi - 1) >> 8; k++) { auto& v = buckets_[k]; if (v.empty() || v.back() != b) v.push_back(b); } };
     idx(b->eip, std::max(b->end, b->eip + 1)); for (auto& d : b->deps) idx(d.first, d.second); }
   TblEntry& e = tbl_[eip & ((1u << kTblBits) - 1)];
-  e.eip = eip; e.code = reinterpret_cast<uint64_t>(b->code);
+  if (!(e.eip >= kThunkBase && e.eip < kThunkBase + kThunkSize && fast_code_.count(e.eip))) { e.eip = eip; e.code = reinterpret_cast<uint64_t>(b->code); }
   // chain waiting branch sites to this block
   auto pend = pending_.find(eip);
   if (pend != pending_.end()) {
@@ -2290,7 +2290,7 @@ void Jit::pick_variant(uint32_t eip) {
   if (!hit) { translate(eip); return; }
   blocks_[eip] = hit;
   TblEntry& e = tbl_[eip & ((1u << kTblBits) - 1)];
-  e.eip = eip; e.code = reinterpret_cast<uint64_t>(hit->code);
+  if (!(e.eip >= kThunkBase && e.eip < kThunkBase + kThunkSize && fast_code_.count(e.eip))) { e.eip = eip; e.code = reinterpret_cast<uint64_t>(hit->code); }
 }
 
 void Jit::run(Thread& t, uint32_t stop_eip) {
@@ -2439,7 +2439,7 @@ void Jit::run(Thread& t, uint32_t stop_eip) {
       if (!b) b = translate(eip);
       if (check_mode && !check_block(t, b)) { rt_.exiting = true; rt_.exit_code = 0xdead0005; return; }
       code = b->code;
-      if (!check_mode) { TblEntry& ne = tbl_[eip & ((1u << kTblBits) - 1)]; ne.eip = eip; ne.code = reinterpret_cast<uint64_t>(code); }   // refill, so the next indirect jump / thunk return to this address hits
+      if (!check_mode) { TblEntry& ne = tbl_[eip & ((1u << kTblBits) - 1)]; if (!(ne.eip >= kThunkBase && ne.eip < kThunkBase + kThunkSize && fast_code_.count(ne.eip))) { ne.eip = eip; ne.code = reinterpret_cast<uint64_t>(code); } }   // refill, so the next indirect jump / thunk return to this address hits
     }
     c.exit_reason = 0;
     enter_(&c, code);

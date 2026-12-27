@@ -64,3 +64,8 @@ set_source_files_properties(src/gfx_metal.mm src/analytics.mm src/server_query.m
 add_executable(a64_test tests/a64_test.cpp)
 target_include_directories(a64_test PRIVATE src)
 target_link_libraries(a64_test capstone)
+
+# Clean-room native SA-MP 0.3.7 protocol core + standalone CLI probe (no samp.dll).
+add_executable(samp-probe tools/samp_probe.cpp src/samp_net/rak_client.cpp src/samp_net/samp_proto.cpp)
+target_include_directories(samp-probe PRIVATE src)
+target_link_libraries(samp-probe "-framework Security" "-framework CoreFoundation")

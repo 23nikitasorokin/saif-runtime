@@ -131,6 +131,7 @@ static void agent_ui_create() {
 }
 
 static uint64_t g_swallow_chat_t_ms = 0;
+static NSView* g_fps_pill = nil;
 static NSTextField* g_fps_label = nil;
 static bool g_fps_visible = true;
 static NSString* current_input_layout_short() {
@@ -178,26 +179,28 @@ static void fps_ui_create() {
   if (!w) return;
   NSView* cv = w.contentView;
   CGFloat W = 220, H = 24;
-  // Bottom-right corner of the game window (width adapts cleanly to content on each update).
-  g_fps_label = [[NSTextField alloc] initWithFrame:NSMakeRect(cv.bounds.size.width - W - 12, 12, W, H)];
+  // Pill container in bottom-right corner; inner label is centered vertically using exact glyph height.
+  g_fps_pill = [[NSView alloc] initWithFrame:NSMakeRect(cv.bounds.size.width - W - 12, 12, W, H)];
+  g_fps_pill.wantsLayer = YES;
+  g_fps_pill.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.06 green:0.08 blue:0.11 alpha:0.78].CGColor;
+  g_fps_pill.layer.cornerRadius = 7;
+  g_fps_pill.layer.borderWidth = 0.75;
+  g_fps_pill.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor;
+  g_fps_pill.hidden = YES;   // stay hidden during splash screen; revealed on first live FPS update
+  g_fps_pill.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+
+  g_fps_label = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
   g_fps_label.editable = NO; g_fps_label.bordered = NO; g_fps_label.selectable = NO;
-  g_fps_label.drawsBackground = YES;
-  g_fps_label.backgroundColor = [NSColor colorWithCalibratedRed:0.06 green:0.08 blue:0.11 alpha:0.78];
+  g_fps_label.drawsBackground = NO;
   g_fps_label.textColor = [NSColor colorWithCalibratedWhite:0.95 alpha:1.0];
   g_fps_label.alignment = NSTextAlignmentCenter;
   g_fps_label.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
-  g_fps_label.wantsLayer = YES;
-  g_fps_label.layer.cornerRadius = 7;
-  g_fps_label.layer.borderWidth = 0.75;
-  g_fps_label.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor;
-  g_fps_label.stringValue = [NSString stringWithFormat:@"%@  ·  Saif %s (%s)", current_input_layout_short(), SAIF_VERSION, SAIF_GIT_HASH];
-  g_fps_label.hidden = YES;   // stay hidden during splash screen; revealed on first live FPS update
-  g_fps_label.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
-  [cv addSubview:g_fps_label positioned:NSWindowAbove relativeTo:nil];
+  [g_fps_pill addSubview:g_fps_label];
+  [cv addSubview:g_fps_pill positioned:NSWindowAbove relativeTo:nil];
 }
 static void fps_ui_toggle() {
   g_fps_visible = !g_fps_visible;
-  if (g_fps_label) dispatch_async(dispatch_get_main_queue(), ^{ g_fps_label.hidden = !g_fps_visible; });
+  if (g_fps_pill) dispatch_async(dispatch_get_main_queue(), ^{ g_fps_pill.hidden = !g_fps_visible; });
 }
 void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms) {
   if (!g_fps_label || !g_fps_visible) return;
@@ -247,21 +250,22 @@ void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms) {
     append([NSString stringWithFormat:@"%.0f, %.0f, %.0f", px, py, pz], fMed, cPos);
   }
 
-  // Center vertically inside the pill.
   NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
   ps.alignment = NSTextAlignmentCenter;
   [attr addAttribute:NSParagraphStyleAttributeName value:ps range:NSMakeRange(0, attr.length)];
-  [attr addAttribute:NSBaselineOffsetAttributeName value:@(-0.5) range:NSMakeRange(0, attr.length)];
 
   dispatch_async(dispatch_get_main_queue(), ^{
-    if (!g_fps_label || !g_fps_label.superview) return;
-    g_fps_label.hidden = !g_fps_visible;
+    if (!g_fps_pill || !g_fps_label || !g_fps_pill.superview) return;
     g_fps_label.attributedStringValue = attr;
-    CGFloat fitW = ceil([attr size].width) + 22.0;
+    NSSize sz = [attr size];
+    CGFloat fitW = ceil(sz.width) + 22.0;
     if (fitW < 140.0) fitW = 140.0;
     CGFloat fitH = 24.0;
-    CGFloat superW = g_fps_label.superview.bounds.size.width;
-    g_fps_label.frame = NSMakeRect(superW - fitW - 12.0, 12.0, fitW, fitH);
+    CGFloat lblH = ceil(sz.height);
+    CGFloat superW = g_fps_pill.superview.bounds.size.width;
+    g_fps_pill.frame = NSMakeRect(superW - fitW - 12.0, 12.0, fitW, fitH);
+    g_fps_label.frame = NSMakeRect(0.0, floor((fitH - lblH) * 0.5), fitW, lblH);
+    g_fps_pill.hidden = !g_fps_visible;
   });
 }
 void platform_draw_splash_label(uint8_t* rgba, int w, int h, const char* text) {

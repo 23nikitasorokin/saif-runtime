@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "codepage.h"
+#include "d3d9.h"
 #include "devserver.h"
 #include "input.h"
 #include "platform.h"
@@ -135,6 +136,69 @@ static uint64_t g_swallow_chat_t_ms = 0;
 static NSView* g_fps_pill = nil;
 static NSTextField* g_fps_label = nil;
 static bool g_fps_visible = true;
+static float g_render_scale = 1.0f;
+static bool g_vsync_on = false;
+static int g_fps_cap = 0;
+static bool g_prefs_loaded = false;
+
+static void ensure_prefs_loaded() {
+  if (g_prefs_loaded) return;
+  g_prefs_loaded = true;
+  NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+  // Saved preferences; env vars override for benchmarking/testing without mutating saved state.
+  if (id v = [ud objectForKey:@"saifRenderScale"]) {
+    float s = [v floatValue];
+    if (s >= 0.35f && s <= 1.0f) g_render_scale = s;
+  }
+  if (const char* env = getenv("GTA_RENDER_SCALE"); env && *env) {
+    char* end = nullptr;
+    float s = strtof(env, &end);
+    if (end != env && s >= 0.35f && s <= 1.0f) g_render_scale = s;
+  }
+  if (id v = [ud objectForKey:@"saifVSync"]) g_vsync_on = [v boolValue];
+  if (getenv("GTA_VSYNC")) g_vsync_on = true;
+  if (id v = [ud objectForKey:@"saifShowFpsHud"]) g_fps_visible = [v boolValue];
+  if (const char* env = getenv("SAIF_FPS_HUD"); env && strcmp(env, "0") == 0) g_fps_visible = false;
+  if (id v = [ud objectForKey:@"saifFpsCap"]) {
+    int c = [v intValue];
+    if (c == 0 || (c >= 30 && c <= 300)) g_fps_cap = c;
+  }
+  if (const char* env = getenv("GTA_FPS_CAP"); env && *env) {
+    int c = atoi(env);
+    if (c == 0 || (c >= 30 && c <= 300)) g_fps_cap = c;
+  }
+}
+
+float platform_get_render_scale() { ensure_prefs_loaded(); return g_render_scale; }
+void platform_set_render_scale(float scale) {
+  ensure_prefs_loaded();
+  scale = std::min(std::max(scale, 0.35f), 1.0f);
+  g_render_scale = scale;
+  [NSUserDefaults.standardUserDefaults setFloat:scale forKey:@"saifRenderScale"];
+  if (Gfx* g = gfx()) g->set_render_scale(scale);
+}
+bool platform_get_vsync() { ensure_prefs_loaded(); return g_vsync_on; }
+void platform_set_vsync(bool on) {
+  ensure_prefs_loaded();
+  g_vsync_on = on;
+  [NSUserDefaults.standardUserDefaults setBool:on forKey:@"saifVSync"];
+  if (Gfx* g = gfx()) g->set_vsync(on);
+}
+bool platform_get_fps_hud_visible() { ensure_prefs_loaded(); return g_fps_visible; }
+void platform_set_fps_hud_visible(bool on) {
+  ensure_prefs_loaded();
+  g_fps_visible = on;
+  [NSUserDefaults.standardUserDefaults setBool:on forKey:@"saifShowFpsHud"];
+  if (g_fps_pill) dispatch_async(dispatch_get_main_queue(), ^{ g_fps_pill.hidden = !g_fps_visible; });
+}
+int platform_get_fps_cap() { ensure_prefs_loaded(); return g_fps_cap; }
+void platform_set_fps_cap(int fps) {
+  ensure_prefs_loaded();
+  if (fps != 0 && (fps < 30 || fps > 300)) fps = 0;
+  g_fps_cap = fps;
+  [NSUserDefaults.standardUserDefaults setInteger:fps forKey:@"saifFpsCap"];
+  if (Gfx* g = gfx()) g->set_fps_cap(fps);
+}
 static NSString* current_input_layout_short() {
   using FnCopyCur = void* (*)();
   using FnGetProp = CFTypeRef (*)(void*, CFStringRef);
@@ -186,18 +250,17 @@ static void switch_input_layout_english() {
 }
 static void fps_ui_create() {
   switch_input_layout_english();
-  static const bool enabled = !getenv("SAIF_FPS_HUD") || strcmp(getenv("SAIF_FPS_HUD"), "0") != 0;
-  if (!enabled) return;
+  ensure_prefs_loaded();
   NSWindow* w = (NSWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
   if (!w) return;
   NSView* cv = w.contentView;
-  CGFloat W = 220, H = 24;
-  // Pill container in bottom-right corner; inner label is centered vertically using exact glyph height.
-  g_fps_pill = [[NSView alloc] initWithFrame:NSMakeRect(cv.bounds.size.width - W - 12, 12, W, H)];
+  CGFloat W = 200, H = 20;
+  // Minimal matte translucent strip in bottom-right corner matching GTA:SA HUD geometry.
+  g_fps_pill = [[NSView alloc] initWithFrame:NSMakeRect(cv.bounds.size.width - W - 10, 10, W, H)];
   g_fps_pill.wantsLayer = YES;
-  g_fps_pill.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.06 green:0.08 blue:0.11 alpha:0.78].CGColor;
-  g_fps_pill.layer.cornerRadius = 7;
-  g_fps_pill.layer.borderWidth = 0.75;
+  g_fps_pill.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.56].CGColor;
+  g_fps_pill.layer.cornerRadius = 3.0;
+  g_fps_pill.layer.borderWidth = 0.5;
   g_fps_pill.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor;
   g_fps_pill.hidden = YES;   // stay hidden during splash screen; revealed on first live FPS update
   g_fps_pill.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
@@ -205,62 +268,70 @@ static void fps_ui_create() {
   g_fps_label = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
   g_fps_label.editable = NO; g_fps_label.bordered = NO; g_fps_label.selectable = NO;
   g_fps_label.drawsBackground = NO;
-  g_fps_label.textColor = [NSColor colorWithCalibratedWhite:0.95 alpha:1.0];
+  g_fps_label.textColor = [NSColor colorWithCalibratedWhite:0.94 alpha:1.0];
   g_fps_label.alignment = NSTextAlignmentCenter;
-  g_fps_label.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+  g_fps_label.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
   [g_fps_pill addSubview:g_fps_label];
   [cv addSubview:g_fps_pill positioned:NSWindowAbove relativeTo:nil];
 }
 static void fps_ui_toggle() {
-  g_fps_visible = !g_fps_visible;
-  if (g_fps_pill) dispatch_async(dispatch_get_main_queue(), ^{ g_fps_pill.hidden = !g_fps_visible; });
+  platform_set_fps_hud_visible(!platform_get_fps_hud_visible());
 }
 void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms) {
-  if (!g_fps_label || !g_fps_visible) return;
+  if (!g_fps_label) return;
+  if (!platform_get_fps_hud_visible()) {
+    dispatch_async(dispatch_get_main_queue(), ^{ if (g_fps_pill) g_fps_pill.hidden = YES; });
+    return;
+  }
   NSString* layout = current_input_layout_short();
   float px = 0.f, py = 0.f, pz = 0.f;
   extern bool samp_player_pos(float& x, float& y, float& z);
   bool has_pos = samp_player_pos(px, py, pz);
 
-  NSFont* fMed  = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
-  NSFont* fSemi = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
-  NSFont* fBold = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightBold];
-  NSColor* cSep   = [NSColor colorWithCalibratedWhite:1.0 alpha:0.28];
-  NSColor* cLabel = [NSColor colorWithCalibratedWhite:1.0 alpha:0.48];
-  NSColor* cVal   = [NSColor colorWithCalibratedWhite:1.0 alpha:0.90];
-  NSColor* cPos   = [NSColor colorWithCalibratedRed:0.70 green:0.76 blue:0.84 alpha:0.78];
-  NSColor* cLang  = [layout isEqualToString:@"EN"]
-      ? [NSColor colorWithCalibratedRed:0.45 green:0.78 blue:1.00 alpha:1.0]
-      : [NSColor colorWithCalibratedRed:1.00 green:0.76 blue:0.38 alpha:1.0];
-  NSColor* cFps = (fps >= 90.0f)
-      ? [NSColor colorWithCalibratedRed:0.36 green:0.90 blue:0.60 alpha:1.0]
-      : (fps >= 60.0f)
-          ? [NSColor colorWithCalibratedRed:1.00 green:0.82 blue:0.40 alpha:1.0]
-          : [NSColor colorWithCalibratedRed:1.00 green:0.42 blue:0.42 alpha:1.0];
+  NSFont* fReg  = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+  NSFont* fMed  = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+  NSFont* fSemi = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold];
+  // Restrained GTA:SA HUD palette: crisp off-white numerals, warm sand-gold layout tag, quiet dividers.
+  NSColor* cDiv   = [NSColor colorWithCalibratedWhite:1.0 alpha:0.20];
+  NSColor* cDot   = [NSColor colorWithCalibratedWhite:1.0 alpha:0.26];
+  NSColor* cLabel = [NSColor colorWithCalibratedWhite:1.0 alpha:0.46];
+  NSColor* cVal   = [NSColor colorWithCalibratedWhite:0.93 alpha:0.94];
+  NSColor* cPos   = [NSColor colorWithCalibratedWhite:0.86 alpha:0.60];
+  NSColor* cLang  = [NSColor colorWithCalibratedRed:0.90 green:0.76 blue:0.48 alpha:0.95];
+  NSColor* cFps   = (fps >= 55.0f)
+      ? [NSColor colorWithCalibratedWhite:0.95 alpha:0.98]
+      : (fps >= 35.0f)
+          ? [NSColor colorWithCalibratedRed:0.91 green:0.73 blue:0.36 alpha:0.98]
+          : [NSColor colorWithCalibratedRed:0.87 green:0.42 blue:0.42 alpha:0.98];
+
+  NSShadow* sh = [[NSShadow alloc] init];
+  sh.shadowOffset = NSMakeSize(0.0, -0.75);
+  sh.shadowBlurRadius = 0.6;
+  sh.shadowColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.75];
 
   NSMutableAttributedString* attr = [[NSMutableAttributedString alloc] init];
   auto append = [&](NSString* s, NSFont* f, NSColor* c) {
-    [attr appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:@{NSFontAttributeName: f, NSForegroundColorAttributeName: c}]];
+    [attr appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:@{
+      NSFontAttributeName: f, NSForegroundColorAttributeName: c, NSShadowAttributeName: sh
+    }]];
   };
-  auto sep = [&]() { append(@"  ·  ", fMed, cSep); };
 
-  // Language first for instant peripheral scan.
-  append(layout, fBold, cLang);
-  sep();
-  append([NSString stringWithFormat:@"%.0f", fps], fBold, cFps);
-  append(@" FPS", fMed, cLabel);
-  sep();
-  append([NSString stringWithFormat:@"%.1f", frame_ms], fSemi, cVal);
-  append(@" ms", fMed, cLabel);
+  append(layout, fSemi, cLang);
+  append(@"  |  ", fReg, cDiv);
+  append([NSString stringWithFormat:@"%.0f", fps], fSemi, cFps);
+  append(@" FPS", fReg, cLabel);
+  append(@"  ·  ", fReg, cDot);
+  append([NSString stringWithFormat:@"%.1f", frame_ms], fMed, cVal);
+  append(@" ms", fReg, cLabel);
   if (gpu_ms > 0.0f) {
-    sep();
-    append(@"GPU ", fMed, cLabel);
-    append([NSString stringWithFormat:@"%.1f", gpu_ms], fSemi, cVal);
-    append(@" ms", fMed, cLabel);
+    append(@"  ·  ", fReg, cDot);
+    append(@"GPU ", fReg, cLabel);
+    append([NSString stringWithFormat:@"%.1f", gpu_ms], fMed, cVal);
+    append(@" ms", fReg, cLabel);
   }
   if (has_pos) {
-    sep();
-    append([NSString stringWithFormat:@"%.0f, %.0f, %.0f", px, py, pz], fMed, cPos);
+    append(@"  |  ", fReg, cDiv);
+    append([NSString stringWithFormat:@"%.0f, %.0f, %.0f", px, py, pz], fReg, cPos);
   }
 
   NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
@@ -271,13 +342,13 @@ void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms) {
     if (!g_fps_pill || !g_fps_label || !g_fps_pill.superview) return;
     g_fps_label.attributedStringValue = attr;
     NSSize sz = [attr size];
-    CGFloat fitW = ceil(sz.width) + 22.0;
-    if (fitW < 140.0) fitW = 140.0;
-    CGFloat fitH = 24.0;
+    CGFloat fitW = ceil(sz.width) + 18.0;
+    if (fitW < 120.0) fitW = 120.0;
+    CGFloat fitH = 20.0;
     CGFloat lblH = ceil(sz.height);
     CGFloat superW = g_fps_pill.superview.bounds.size.width;
-    g_fps_pill.frame = NSMakeRect(superW - fitW - 12.0, 12.0, fitW, fitH);
-    g_fps_label.frame = NSMakeRect(0.0, floor((fitH - lblH) * 0.5), fitW, lblH);
+    g_fps_pill.frame = NSMakeRect(superW - fitW - 10.0, 10.0, fitW, fitH);
+    g_fps_label.frame = NSMakeRect(0.0, floor((fitH - lblH) * 0.5) - 0.5, fitW, lblH);
     g_fps_pill.hidden = !g_fps_visible;
   });
 }

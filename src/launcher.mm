@@ -11,6 +11,7 @@
 
 #include "launcher.h"
 #include "log.h"
+#include "platform.h"
 #include "samp_client.h"
 #include "codepage.h"
 #include "server_query.h"
@@ -1553,6 +1554,43 @@ static void open_support_folder(NSString* sub) {
 
 @end
 
+@interface SaifInGameMenuTarget : NSObject <NSMenuDelegate>
+@property(assign) NSMenu* scaleMenu;
+@property(assign) NSMenu* capMenu;
+@property(assign) NSMenuItem* vsyncItem;
+@property(assign) NSMenuItem* hudItem;
+@end
+
+@implementation SaifInGameMenuTarget
+- (void)menuNeedsUpdate:(NSMenu*)menu {
+  float cur = gta::platform_get_render_scale();
+  for (NSMenuItem* it in self.scaleMenu.itemArray) {
+    float v = float(it.tag) / 100.0f;
+    it.state = (fabsf(cur - v) < 0.02f) ? NSControlStateValueOn : NSControlStateValueOff;
+  }
+  int cap = gta::platform_get_fps_cap();
+  for (NSMenuItem* it in self.capMenu.itemArray) {
+    it.state = (it.tag == cap) ? NSControlStateValueOn : NSControlStateValueOff;
+  }
+  self.vsyncItem.state = gta::platform_get_vsync() ? NSControlStateValueOn : NSControlStateValueOff;
+  self.hudItem.state = gta::platform_get_fps_hud_visible() ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (void)pickScale:(NSMenuItem*)sender {
+  gta::platform_set_render_scale(float(sender.tag) / 100.0f);
+}
+- (void)pickCap:(NSMenuItem*)sender {
+  gta::platform_set_fps_cap(int(sender.tag));
+}
+- (void)toggleVSync:(NSMenuItem*)sender {
+  gta::platform_set_vsync(!gta::platform_get_vsync());
+}
+- (void)toggleHud:(NSMenuItem*)sender {
+  gta::platform_set_fps_hud_visible(!gta::platform_get_fps_hud_visible());
+}
+@end
+
+static SaifInGameMenuTarget* g_ingame_menu_target = nil;
+
 static void install_menu() {
   NSString* name = NSProcessInfo.processInfo.processName;
   NSMenu* bar = [NSMenu new];
@@ -1585,6 +1623,48 @@ static void install_menu() {
   [e addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
   [e addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
   editItem.submenu = e;
+  // In Game menu: live persistent controls for Render Scale, VSync, and Performance HUD.
+  if (!g_ingame_menu_target) g_ingame_menu_target = [SaifInGameMenuTarget new];
+  NSMenuItem* igItem = [NSMenuItem new];
+  [bar addItem:igItem];
+  NSMenu* ig = [[NSMenu alloc] initWithTitle:@"In Game"];
+  ig.delegate = g_ingame_menu_target;
+  NSMenuItem* scaleItem = [[NSMenuItem alloc] initWithTitle:@"Render Scale" action:nil keyEquivalent:@""];
+  NSMenu* scaleMenu = [[NSMenu alloc] initWithTitle:@"Render Scale"];
+  scaleMenu.delegate = g_ingame_menu_target;
+  const struct { const char* title; int pct; } scales[] = {
+    {"100% (Native)", 100}, {"85%", 85}, {"75%", 75}, {"65%", 65}, {"50%", 50},
+  };
+  for (auto& s : scales) {
+    NSMenuItem* si = [scaleMenu addItemWithTitle:@(s.title) action:@selector(pickScale:) keyEquivalent:@""];
+    si.target = g_ingame_menu_target;
+    si.tag = s.pct;
+  }
+  scaleItem.submenu = scaleMenu;
+  [ig addItem:scaleItem];
+  NSMenuItem* capItem = [[NSMenuItem alloc] initWithTitle:@"FPS Cap" action:nil keyEquivalent:@""];
+  NSMenu* capMenu = [[NSMenu alloc] initWithTitle:@"FPS Cap"];
+  capMenu.delegate = g_ingame_menu_target;
+  const struct { const char* title; int fps; } caps[] = {
+    {"Off", 0}, {"60 FPS", 60}, {"90 FPS", 90}, {"100 FPS (+C)", 100}, {"120 FPS", 120}, {"144 FPS", 144},
+  };
+  for (auto& c : caps) {
+    NSMenuItem* ci = [capMenu addItemWithTitle:@(c.title) action:@selector(pickCap:) keyEquivalent:@""];
+    ci.target = g_ingame_menu_target;
+    ci.tag = c.fps;
+  }
+  capItem.submenu = capMenu;
+  [ig addItem:capItem];
+  NSMenuItem* vsItem = [ig addItemWithTitle:@"VSync" action:@selector(toggleVSync:) keyEquivalent:@""];
+  vsItem.target = g_ingame_menu_target;
+  [ig addItem:NSMenuItem.separatorItem];
+  NSMenuItem* hudItem = [ig addItemWithTitle:@"Performance HUD" action:@selector(toggleHud:) keyEquivalent:@"f"];
+  hudItem.target = g_ingame_menu_target;
+  g_ingame_menu_target.scaleMenu = scaleMenu;
+  g_ingame_menu_target.capMenu = capMenu;
+  g_ingame_menu_target.vsyncItem = vsItem;
+  g_ingame_menu_target.hudItem = hudItem;
+  igItem.submenu = ig;
   NSMenuItem* helpItem = [NSMenuItem new];
   [bar addItem:helpItem];
   NSMenu* h = [[NSMenu alloc] initWithTitle:@"Help"];

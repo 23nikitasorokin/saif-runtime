@@ -11,6 +11,9 @@ extern "C" void objc_autoreleasePoolPop(void*);
 #include <cstdlib>
 #include <atomic>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <time.h>
+#include <unistd.h>
 #include <cstring>
 #include <algorithm>
 #include <arm_neon.h>
@@ -816,6 +819,12 @@ struct MetalGfx : Gfx {
   id<MTLTexture> color = nil, depth = nil, white = nil;
   id<MTLTexture> scene_color = nil, scene_depth = nil, ui_color = nil, ui_depth = nil;
   uint32_t scene_w = 0, scene_h = 0;
+  float cur_render_scale = 1.0f;
+  std::atomic<float> pending_render_scale{0.0f};
+  std::atomic<int> pending_vsync{-1};
+  std::atomic<int> fps_cap{0};
+  bool vsync_active = false;
+  uint64_t pace_next_ns = 0;
   bool split_ui_scale = false, in_ui_phase = false;
   id<MTLTexture> front = nil; bool front_valid = false;   // copy of the last presented frame (SA-MP only)
   id<MTLCommandBuffer> cb = nil;
@@ -1120,7 +1129,9 @@ struct MetalGfx : Gfx {
       if (layer) {
         layer.device = dev; layer.pixelFormat = MTLPixelFormatBGRA8Unorm; layer.framebufferOnly = YES;
         // The game asks for D3DPRESENT_INTERVAL_IMMEDIATE: honour it, otherwise every frame is quantised to the display refresh (14 ms -> 16.7 ms on 60/120 Hz).
-        layer.displaySyncEnabled = (vsync || getenv("GTA_VSYNC")) ? YES : NO;
+        vsync_active = vsync || platform_get_vsync();
+        layer.displaySyncEnabled = vsync_active ? YES : NO;
+        fps_cap.store(platform_get_fps_cap(), std::memory_order_release);
       }
       MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
       pd.vertexFunction = [lib newFunctionWithName:@"bvs"];
@@ -1150,28 +1161,40 @@ struct MetalGfx : Gfx {
     return true;
   }
 
-  static float read_render_scale() {
-    const char* s = getenv("GTA_RENDER_SCALE");
-    if (!s || !*s) return 1.0f;
-    char* end = nullptr;
-    float v = strtof(s, &end);
-    if (end == s || !std::isfinite(v)) return 1.0f;
-    return std::min(std::max(v, 0.35f), 1.0f);
+  void set_render_scale(float s) override {
+    if (!std::isfinite(s)) return;
+    s = std::min(std::max(s, 0.35f), 1.0f);
+    pending_render_scale.store(s, std::memory_order_release);
+  }
+  void set_vsync(bool on) override {
+    pending_vsync.store(on ? 1 : 0, std::memory_order_release);
+  }
+  void set_fps_cap(int fps) override {
+    if (fps != 0 && (fps < 30 || fps > 300)) fps = 0;
+    fps_cap.store(fps, std::memory_order_release);
   }
   void resize(uint32_t W, uint32_t H) override {
     end_pass();
-    static const float scale = read_render_scale();
+    float scale = cur_render_scale;
+    if (lw == 0 && lh == 0) {
+      scale = platform_get_render_scale();
+      cur_render_scale = scale;
+    }
     static const bool scale_ui = getenv("GTA_SCALE_UI") != nullptr;
     lw = W; lh = H;
     split_ui_scale = (scale < 0.999f && !scale_ui);
     scene_w = (scale < 0.999f) ? std::max(64u, uint32_t(std::lround(W * scale))) : W;
     scene_h = (scale < 0.999f) ? std::max(64u, uint32_t(std::lround(H * scale))) : H;
     w = scene_w; h = scene_h;
-    static bool logged = false;
-    if (!logged && scale < 0.999f) {
-      logged = true;
-      fprintf(stderr, "[metal] GTA_RENDER_SCALE=%.2f (3D %ux%u -> %s %ux%u)\n",
-              scale, scene_w, scene_h, split_ui_scale ? "native UI" : "scaled UI", W, H);
+    static float last_logged_scale = -1.0f;
+    if (fabsf(scale - last_logged_scale) > 0.001f) {
+      last_logged_scale = scale;
+      if (scale < 0.999f) {
+        fprintf(stderr, "[metal] render scale %.2f (3D %ux%u -> %s %ux%u)\n",
+                scale, scene_w, scene_h, split_ui_scale ? "native UI" : "scaled UI", W, H);
+      } else {
+        fprintf(stderr, "[metal] render scale 1.00 (native %ux%u)\n", W, H);
+      }
     }
     MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:scene_w height:scene_h mipmapped:NO];
     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;
@@ -2625,7 +2648,40 @@ struct MetalGfx : Gfx {
       [cb commit];
       cb = nil;
       reset_to_scene_bb();
+      if (int pv = pending_vsync.exchange(-1, std::memory_order_acq_rel); pv >= 0 && layer) {
+        vsync_active = (pv != 0);
+        layer.displaySyncEnabled = vsync_active ? YES : NO;
+        pace_next_ns = 0;
+        fprintf(stderr, "[metal] vsync -> %s\n", vsync_active ? "ON" : "OFF");
+      }
+      if (float ps = pending_render_scale.exchange(0.0f, std::memory_order_acq_rel); ps > 0.0f && fabsf(ps - cur_render_scale) > 0.001f) {
+        cur_render_scale = ps;
+        if (lw && lh) resize(lw, lh);
+      }
       if (!overflow_bufs.empty()) overflow_bufs.clear();
+      // Precision host-side frame pacer (sleep + short spin) for rock-solid +C / fast shooting timing when VSync is off.
+      if (int cap = fps_cap.load(std::memory_order_acquire); cap > 0 && !vsync_active) {
+        uint64_t interval_ns = 1000000000ull / uint64_t(cap);
+        uint64_t now_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (pace_next_ns == 0 || now_ns > pace_next_ns + interval_ns * 2) {
+          pace_next_ns = now_ns + interval_ns;
+        } else {
+          if (pace_next_ns > now_ns) {
+            uint64_t rem = pace_next_ns - now_ns;
+            if (rem > 1500000ull) {
+              uint64_t sleep_ns = rem - 1000000ull;
+              struct timespec ts{time_t(sleep_ns / 1000000000ull), long(sleep_ns % 1000000000ull)};
+              nanosleep(&ts, nullptr);
+            }
+            while (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) < pace_next_ns) {
+              asm volatile("yield");
+            }
+          }
+          pace_next_ns += interval_ns;
+        }
+      } else {
+        pace_next_ns = 0;
+      }
       // SA-MP's join/connect screen draws only the UI (no world pass clears colour), so the cached chat texture would blend over the previous
       // frame and leave scrolled lines behind as ghosts. Treat the backbuffer as discarded after present there; singleplayer keeps its contents.
       if (static const bool samp = samp_enabled(); samp) { pend_clear_c = true; pend_color = MTLClearColorMake(0, 0, 0, 1); }

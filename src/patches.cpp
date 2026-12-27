@@ -1766,7 +1766,8 @@ void apply_guest_patches(Runtime& rt) {
     {0x57c043, {0xdb, 0x44, 0x24, 0x10, 0x68}, {0xe9, 0xe5, 0x00, 0x00, 0x00}, "front-end hand cursor"},   // jmp 0x57c12d
     {0x57c135, {0xdb, 0x86, 0xbc, 0x00, 0x00, 0x00}, {0xeb, 0xf6, 0x90, 0x90, 0x90, 0x90}, "front-end arrow cursor"},   // jmp 0x57c12d
   };
-  if (getenv("GTA_RENDER_SCALE")) {
+  // Always install lightweight UI-phase boundary hooks so Render Scale can be toggled live from the menu bar.
+  {
     uint32_t t_ui = rt.make_thunk("saif", "EnterUiPhase");
     rt.register_fast_thunk(t_ui, ft_EnterUiPhase, 0);
     auto patch_ui_entry = [&](uint32_t va, const uint8_t* expect, size_t n, const char* name) {

@@ -10,14 +10,16 @@ All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with 
 | Free driving / highway | **144–155** | 3.4–5.2 ms | 4.7–7.4 ms |
 | Interiors | **~147** | 6.8 ms | 7.4 ms |
 | Live SA-MP server (`GTA_DRAW_DIST=1.8`) | **102–133** | 5.6–8.2 ms | 5.0–6.1 ms |
-| Clean City Hall baseline (local test range) | **123.6** | 6.0–7.2 ms | 5.7–8.0 ms |
+| Clean City Hall baseline (local test range) | **148.1** | 5.1 ms | 5.6 ms |
 | 40 vehicles @ LS Airport | **107–120** | 7.1–7.6 ms | 4.7–6.7 ms |
-| Heavy crowd `/stress 2` (60 animated actors + 25 cars) | **64–71** | 12.8–14.3 ms | 5.8–8.2 ms |
+| Heavy crowd `/stress 2` (60 static `CActor` + 25 cars) | **67–81** | 11.2–13.7 ms | 5.8–8.1 ms |
+| Live NPC crowd `/stress 2` (60 real running `open.mp` NPCs + 25 cars) | **54–61** | 15.2–17.3 ms | 6.1–7.6 ms |
 
 ---
 
 ## Performance — Metal Renderer (`src/gfx_metal.mm`)
 - **Direct Metal encoder IMP caching (`EncImps`)** — caches `class_getMethodImplementation` pointers for `setRenderPipelineState:`, `setVertexBytes:`, `setVertexBufferOffset:`, `setVertexBuffer:`, `setFragmentBytes:`, `setFragmentTexture:`, `setFragmentSamplerState:`, `drawIndexedPrimitives:`, and `drawPrimitives:`, removing `objc_msgSend` lookup overhead across ~1.5–2.5M calls per 5s.
+- **Cached `(vdecl, fvf) -> (Layout, used, lhash)` + `ctz` stream loops + redundant `setVertexBufferOffset:` skip** (`4110559`) — eliminates per-draw layout recomputation, FNV hashing, and ~45 empty stream-loop iterations per draw call.
 - **Cached ring-buffer pointers (`pool_ptr[3]`)** — eliminates `objc_msgSend(contents)` inside `ring_alloc_fast`, `ring_alloc`, and `upload`.
 - **Disabled texture-stage early-out (`nstages`)** — skips stages 1–3 on fixed-function draws where `D3DTOP_DISABLE` is active (most SA-MP draws).
 - **Specialized fixed-function shaders** — `ffs_no_alpha_test` (enables Early-Z), `ffs_1s_at`, `ffs_1s_opaque`, `ffs_1s_mod_at`, `ffs_1s_mod_opaque`, `ffs_2s_at`, `ffs_2s_opaque`, and `fvs_1s`/`fvs_2s`.
@@ -30,6 +32,11 @@ All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with 
 
 ## Performance — JIT, Intrinsics & OS (`src/jit.cpp`, `src/patches.cpp`, `src/win32_kernel.cpp`, `src/vfs.cpp`)
 - **Native ARM64 `PUSHAD`/`POPAD` (`0x60`/`0x61`)** in `src/jit.cpp` — eliminates the majority of Unicorn fallbacks inside SA-MP hooks.
+- **Indirect `fast_thunk` trampolines in `Jit::tbl_` (`5757ddb`, `24c23a9`, `3b4cac5`)** — dedicated 64 KB `MAP_JIT` arena (`fast_cache_`) reinstalled in `Jit::flush()` for 18 hot D3D9 COM methods (`DrawPrimitive`, `DrawIndexedPrimitive`, `DrawPrimitiveUP`, `DrawIndexedPrimitiveUP`, `SetTexture`, `SetRenderState`, `SetTextureStageState`, `SetSamplerState`, `SetIndices`, `SetStreamSource`, `SetTransform`, `SetMaterial`, `SetLight`, `LightEnable`, `SetFVF`, `SetVertexDeclaration`, `SetVertexShader`, `SetPixelShader`) plus `SetSampFog` and `SetScissorRect` equality early-out.
+- **Paired `ldp_x` dispatch & budget-check removal on `ret` / `fast_thunk` (`4d0ef0c`)** — loads `entry.eip` and `entry.code` in a single instruction and removes redundant `O_BUDGET` load/sub/store churn from function returns.
+- **Native 8-bit `mul`/`imul` (`d312b06`)** — eliminates SA-MP `onfoot` sync `imulb` Unicorn fallbacks on real running players (**`31,722 -> 366`**, **-98.8%**).
+- **O(log N) guest heap free-list (`1580ada`)** — replaced `std::multimap` with `std::set<std::pair<uint32_t, uint32_t>>` in `src/guest.h` / `src/guest.cpp`, removing `O(N)` `equal_range` scans on `HeapFree` (~261 ms/5s under 60-NPC packet churn). Improved real-NPC `/stress 2` from **43.6–46.7 FPS (`20.2–21.7 ms CPU`)** to **53.9–61.1 FPS (`15.2–17.3 ms CPU`, +31%)** and clean City Hall to **148.1 FPS**.
+- **Stack-allocated `StateGuard` & zero-alloc text cache key (`f71e342`)** — eliminated ~570 MB/5s heap churn in `src/d3dx9.cpp` and raised text cache `512 -> 2048`.
 - **Direct leaf `fast_thunk` dispatch (`src/guest.h`, `src/jit.cpp`, `src/patches.cpp`, `src/samp.cpp`)** — bypasses `exit_stub_`/`Jit::run`/`on_thunk`/`std::function` with a direct ARM64 `blr` + hash-table return dispatch for 11 hottest pure-leaf intrinsics (`RwMatrixMultiply`, `CMatrixMulVec`, `CMatrixInvert`, `EdgeToggle3`, `EntityTransformFromObjSpace`, `SimpleTransformMulVec`, `QuatAngleInvSin`, `CVectorNormalise`, `Multiply3x3VecMat`, `SampObjFindByGtaPtr`, `StrICmp`).
 - **97.3% Unicorn fallback reduction (`16,132 -> ~400` in `/stress 2`)** — native `STD`, `DF=1` support in `SCASB`/`CMPSB`, native `REPE CMPSD`, and 0-instruction collapse of `push ss; pop ss` (`0x16 0x17` @ `0xcb73f2`). Combined JIT series improved `/stress 2` from **52.5–55.6 FPS** (`16.6–17.7 ms CPU`) to **64.0–71.1 FPS** (`12.8–14.3 ms CPU`).
 - **SA-MP `0.3.7-R5` 100 FPS cap unlocked** (`0x300a1d89`: `7d -> eb`) and `gta_sa.exe` 2 ms floor cleared (`0x53e94c -> 0`) when the in-game Frame Limiter is OFF (`GTA_LOCK_FPS=1` restores the cap).
@@ -48,6 +55,7 @@ All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with 
 - **VFS caching** — caches read lookups and read-only `AUDIO/STREAMS` file descriptor to eliminate per-frame open/close.
 
 ## SA-MP Stability, Correctness & Crash Fixes (`src/samp.cpp`, `src/d3dx9.cpp`, `src/gfx_metal.mm`)
+- **CJ `RebuildPlayer` race guard (`a68c939`)** — guest stub in `src/samp.cpp` re-checks `ped != 0 && word [ped + 0x22] == 0` right before calling `RebuildPlayer`, fixing stretched/broken CJ mesh when a server spawns a non-CJ skin (e.g. skin 230).
 - **TAB scoreboard & 2D state cache fix (`src/d3dx9.cpp`)** — `setup_2d` and `~StateGuard()` now bump `rs_gen`/`vu_gen`/`fu_gen`/`ss_gen` so `ID3DXFont::DrawTextA/W` and `ID3DXSprite::Draw` no longer leave the Metal encoder cache stale.
 - **`CEventPool` expanded `200 -> 4000` (`0x551176`)** + NULL guards in `CEvent::Clone` (`0x4b5d72 -> 0x4b5d96`), tail copy helper (`0x420ed8`), and `CEventGroup::Add` (`0x4ab55e`) — prevents `SIGBUS` crashes during heavy crowds and chained vehicle explosions.
 - **NULL `m_pIntelligence` guard (`0x4e7529`)** — prevents crashes when remote/dummy peds enter `CAEPedAudioEntity` without AI state.

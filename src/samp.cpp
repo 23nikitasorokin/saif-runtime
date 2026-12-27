@@ -573,11 +573,10 @@ void samp_tick(Runtime& rt) {
         hput({0x6a, 0x00});                       // push 0 (dummy Packet*)
         hput({0xb8}); himm(0x3000acf0);           // mov eax, CNetGame::Packet_ConnectionLost
         hput({0xff, 0xd0});                       // call eax (ret 4)
-        // Delay next Connect() by ~4s (GetTickCount + 1000 stored in m_dwLastConnectAttempt @ +0x3d1)
-        // so the server drops the old session before we rejoin and avoids "Unacceptable NickName".
+        // Reset m_dwLastConnectAttempt (@ +0x3d1) to GetTickCount() (NO future offset — unsigned subtraction
+        // `now - last <= 0xbb8` would wrap to 0xFFFFxxxx and reconnect immediately!). Forces a full 3s wait.
         hput({0xb8}); himm(gtc_fn);               // mov eax, kernel32!GetTickCount
         hput({0xff, 0xd0});                       // call eax
-        hput({0x05}); himm(1000);                 // add eax, 1000
         hput({0x8b, 0x0d}); himm(0x3026eb94);     // mov ecx, [pNetGame]
         hput({0x85, 0xc9});                       // test ecx, ecx
         hput({0x74, 0x06});                       // jz .done

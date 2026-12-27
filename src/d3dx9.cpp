@@ -268,13 +268,28 @@ API("d3dx9_25", D3DXGetImageInfoFromFileA, 2) {
 // ---- 2D drawing helpers (pre-transformed quads through the D3D9 backend) ----------------------------------------------------------
 struct V2D { float x, y, z, rhw; uint32_t color; float u, v; };
 struct StateGuard {
-  std::unique_ptr<D3DState> saved;
-  StateGuard() : saved(new D3DState(d3d_state())) {}
+  D3DState& s;
+  uint32_t rs7, rs14, rs15, rs19, rs20, rs22, rs27, rs28, rs52, rs137, rs168, rs174;
+  uint32_t t0[6], t11, t14;
+  uint32_t ss0[5];
+  uint32_t tex0, vs, ps, vdecl, fvf;
+  uint64_t rg, vg, fg, sg;
+  StateGuard() : s(d3d_state()),
+    rs7(s.rs[7]), rs14(s.rs[14]), rs15(s.rs[15]), rs19(s.rs[19]), rs20(s.rs[20]), rs22(s.rs[22]),
+    rs27(s.rs[27]), rs28(s.rs[28]), rs52(s.rs[52]), rs137(s.rs[137]), rs168(s.rs[168]), rs174(s.rs[174]),
+    t0{s.tss[0][1], s.tss[0][2], s.tss[0][3], s.tss[0][4], s.tss[0][5], s.tss[0][6]},
+    t11(s.tss[1][1]), t14(s.tss[1][4]),
+    ss0{s.ss[0][1], s.ss[0][2], s.ss[0][5], s.ss[0][6], s.ss[0][7]},
+    tex0(s.textures[0]), vs(s.vs), ps(s.ps), vdecl(s.vdecl), fvf(s.fvf),
+    rg(s.rs_gen), vg(s.vu_gen), fg(s.fu_gen), sg(s.ss_gen) {}
   ~StateGuard() {
-    D3DState& cur = d3d_state();
-    uint64_t rg = cur.rs_gen + 1, vg = cur.vu_gen + 1, fg = cur.fu_gen + 1, sg = cur.ss_gen + 1;
-    cur = *saved;
-    cur.rs_gen = rg; cur.vu_gen = vg; cur.fu_gen = fg; cur.ss_gen = sg;
+    s.rs[7] = rs7; s.rs[14] = rs14; s.rs[15] = rs15; s.rs[19] = rs19; s.rs[20] = rs20; s.rs[22] = rs22;
+    s.rs[27] = rs27; s.rs[28] = rs28; s.rs[52] = rs52; s.rs[137] = rs137; s.rs[168] = rs168; s.rs[174] = rs174;
+    s.tss[0][1] = t0[0]; s.tss[0][2] = t0[1]; s.tss[0][3] = t0[2]; s.tss[0][4] = t0[3]; s.tss[0][5] = t0[4]; s.tss[0][6] = t0[5];
+    s.tss[1][1] = t11; s.tss[1][4] = t14;
+    s.ss[0][1] = ss0[0]; s.ss[0][2] = ss0[1]; s.ss[0][5] = ss0[2]; s.ss[0][6] = ss0[3]; s.ss[0][7] = ss0[4];
+    s.textures[0] = tex0; s.vs = vs; s.ps = ps; s.vdecl = vdecl; s.fvf = fvf;
+    s.rs_gen = s.rs_gen + 1; s.vu_gen = s.vu_gen + 1; s.fu_gen = s.fu_gen + 1; s.ss_gen = s.ss_gen + 1;
   }
 };
 static void setup_2d(D3DState& s, uint32_t tex) {
@@ -342,14 +357,22 @@ static std::set<uint32_t>& sprites() { static std::set<uint32_t> s; return s; }
 struct TextTex { uint32_t com = 0, id = 0; int w = 0, h = 0; };
 static TextTex* text_texture(Runtime& rt, uint32_t font, const std::string& str, float maxw, bool draw) {
   static std::unordered_map<std::string, TextTex> cache;
-  int32_t hgt = rt.g.at<int32_t>(com_user1(rt, font));
-  uint32_t weight = rt.g.at<uint32_t>(com_user1(rt, font) + 8), italic = rt.g.at<uint32_t>(com_user1(rt, font) + 16) & 0xff;
-  TextStyle st; st.face = (const char*)rt.g.ptr(com_user1(rt, font) + 28);
-  st.px = hgt < 0 ? float(-hgt) : float(hgt) * 0.8f; if (st.px < 1) st.px = 1;
-  st.bold = weight >= 600; st.italic = italic != 0;
-  std::string key = st.face + "|" + std::to_string(int(st.px * 10)) + (st.bold ? "b" : "n") + (st.italic ? "i" : "n") + "|" + std::to_string(int(maxw)) + "|" + str;
+  uint32_t font_data = com_user1(rt, font);
+  int32_t hgt = rt.g.at<int32_t>(font_data);
+  uint32_t weight = rt.g.at<uint32_t>(font_data + 8), italic = rt.g.at<uint32_t>(font_data + 16) & 0xff;
+  const char* face = (const char*)rt.g.ptr(font_data + 28);
+  float px = hgt < 0 ? float(-hgt) : float(hgt) * 0.8f; if (px < 1) px = 1;
+  bool bold = weight >= 600, ital = italic != 0;
+  static std::string key;
+  key.clear();
+  key.append(face);
+  char hdr[32];
+  int hlen = snprintf(hdr, sizeof hdr, "|%d%c%c|%d|", int(px * 10), bold ? 'b' : 'n', ital ? 'i' : 'n', int(maxw));
+  key.append(hdr, size_t(hlen));
+  key.append(str);
   auto it = cache.find(key);
   if (it != cache.end() && (it->second.com || !draw)) return &it->second;
+  TextStyle st; st.face = face; st.px = px; st.bold = bold; st.italic = ital;
   TextTex t;
   std::vector<uint8_t> rgba;
   bool ok = text_layout(str, st, maxw, t.w, t.h, draw ? &rgba : nullptr);
@@ -357,7 +380,7 @@ static TextTex* text_texture(Runtime& rt, uint32_t font, const std::string& str,
     t.com = make_texture_rgba(rt, std::move(rgba), t.w, t.h, 1, 0, F_A8R8G8B8, 1);
     t.id = com_user0(rt, t.com);
   }
-  if (cache.size() > 512) {   // free the previous generation (not this one: draws queued this frame may still reference it)
+  if (cache.size() > 2048) {   // free the previous generation (not this one: draws queued this frame may still reference it)
     static std::vector<uint32_t> stale;
     for (uint32_t c : stale) d3d_free_texture(rt, c);
     stale.clear();

@@ -385,8 +385,125 @@ static uint32_t ft_SetStreamSource(Ctx* c, uint8_t* base) {
   d3d_state().streams[idx] = {d3d_ft_obj(base, d3d_ft_arg(c, base, 2)), d3d_ft_arg(c, base, 3), d3d_ft_arg(c, base, 4)};
   return 0;
 }
+static Runtime* g_d3d_rt = nullptr;
+static uint32_t verts_for(uint32_t type, uint32_t pc);
+static float* matrix_slot(uint32_t t);
+static uint32_t ft_SetTransform(Ctx* c, uint8_t* base) {
+  uint32_t t = d3d_ft_arg(c, base, 1);
+  if (float* m = matrix_slot(t)) {
+    const void* src = base + d3d_ft_arg(c, base, 2);
+    if (memcmp(m, src, 64) != 0) {
+      memcpy(m, src, 64);
+      if (t == 2 || t == 3 || t == 256 || (t >= 16 && t < 20)) d3d_state().vu_gen++;
+    }
+  }
+  return 0;
+}
+static uint32_t ft_SetMaterial(Ctx* c, uint8_t* base) {
+  D3DState& s = d3d_state();
+  const void* src = base + d3d_ft_arg(c, base, 1);
+  if (memcmp(&s.material, src, sizeof(D3DState::Material)) != 0) {
+    memcpy(&s.material, src, sizeof(D3DState::Material));
+    s.vu_gen++;
+  }
+  return 0;
+}
+static uint32_t ft_SetLight(Ctx* c, uint8_t* base) {
+  uint32_t i = d3d_ft_arg(c, base, 1);
+  if (i >= 8) return 0;
+  const uint8_t* p = base + d3d_ft_arg(c, base, 2);
+  D3DState& s = d3d_state();
+  D3DState::Light& L = s.lights[i];
+  bool en = L.enabled;
+  memcpy(&L.type, p, 4); memcpy(L.diffuse, p + 4, 16); memcpy(L.specular, p + 20, 16); memcpy(L.ambient, p + 36, 16);
+  memcpy(L.position, p + 52, 12); memcpy(L.direction, p + 64, 12);
+  memcpy(&L.range, p + 76, 4); memcpy(&L.falloff, p + 80, 4); memcpy(&L.att0, p + 84, 4); memcpy(&L.att1, p + 88, 4);
+  memcpy(&L.att2, p + 92, 4); memcpy(&L.theta, p + 96, 4); memcpy(&L.phi, p + 100, 4);
+  L.valid = true; L.enabled = en;
+  s.vu_gen++;
+  return 0;
+}
+static uint32_t ft_LightEnable(Ctx* c, uint8_t* base) {
+  uint32_t i = d3d_ft_arg(c, base, 1);
+  if (i < 8) {
+    D3DState& s = d3d_state();
+    bool en = d3d_ft_arg(c, base, 2) != 0;
+    if (s.lights[i].enabled != en) { s.lights[i].enabled = en; s.vu_gen++; }
+  }
+  return 0;
+}
+static uint32_t ft_SetFVF(Ctx* c, uint8_t* base) {
+  uint32_t fvf = d3d_ft_arg(c, base, 1);
+  D3DState& s = d3d_state();
+  s.fvf = fvf;
+  if (fvf) s.vdecl = 0;
+  return 0;
+}
+static uint32_t ft_SetVertexDeclaration(Ctx* c, uint8_t* base) {
+  uint32_t id = d3d_ft_obj(base, d3d_ft_arg(c, base, 1));
+  D3DState& s = d3d_state();
+  s.vdecl = id;
+  if (id) s.fvf = 0;
+  return 0;
+}
+static uint32_t ft_SetVertexShader(Ctx* c, uint8_t* base) {
+  d3d_state().vs = d3d_ft_obj(base, d3d_ft_arg(c, base, 1));
+  return 0;
+}
+static uint32_t ft_SetPixelShader(Ctx* c, uint8_t* base) {
+  d3d_state().ps = d3d_ft_obj(base, d3d_ft_arg(c, base, 1));
+  return 0;
+}
+static uint32_t ft_DrawPrimitive(Ctx* c, uint8_t* base) {
+  DrawCall dc;
+  dc.prim_type = d3d_ft_arg(c, base, 1);
+  dc.base_vertex = d3d_ft_arg(c, base, 2);
+  dc.prim_count = d3d_ft_arg(c, base, 3);
+  dc.num_verts = verts_for(dc.prim_type, dc.prim_count);
+  gfx()->draw(*g_d3d_rt, d3d_state(), dc);
+  return 0;
+}
+static uint32_t ft_DrawIndexedPrimitive(Ctx* c, uint8_t* base) {
+  DrawCall dc;
+  dc.prim_type = d3d_ft_arg(c, base, 1);
+  dc.base_vertex = (int32_t)d3d_ft_arg(c, base, 2);
+  dc.min_index = d3d_ft_arg(c, base, 3);
+  dc.num_verts = d3d_ft_arg(c, base, 4);
+  dc.start_index = d3d_ft_arg(c, base, 5);
+  dc.prim_count = d3d_ft_arg(c, base, 6);
+  dc.indexed = true;
+  gfx()->draw(*g_d3d_rt, d3d_state(), dc);
+  return 0;
+}
+static uint32_t ft_DrawPrimitiveUP(Ctx* c, uint8_t* base) {
+  DrawCall dc;
+  dc.prim_type = d3d_ft_arg(c, base, 1);
+  dc.prim_count = d3d_ft_arg(c, base, 2);
+  dc.num_verts = verts_for(dc.prim_type, dc.prim_count);
+  dc.up_vertices = base + d3d_ft_arg(c, base, 3);
+  dc.up_stride = d3d_ft_arg(c, base, 4);
+  dc.up_vertex_bytes = dc.num_verts * dc.up_stride;
+  gfx()->draw(*g_d3d_rt, d3d_state(), dc);
+  return 0;
+}
+static uint32_t ft_DrawIndexedPrimitiveUP(Ctx* c, uint8_t* base) {
+  DrawCall dc;
+  dc.prim_type = d3d_ft_arg(c, base, 1);
+  dc.min_index = d3d_ft_arg(c, base, 2);
+  dc.num_verts = d3d_ft_arg(c, base, 3);
+  dc.prim_count = d3d_ft_arg(c, base, 4);
+  dc.indexed = true;
+  dc.up_indices = base + d3d_ft_arg(c, base, 5);
+  dc.up_index32 = d3d_ft_arg(c, base, 6) == F_INDEX32;
+  dc.up_vertices = base + d3d_ft_arg(c, base, 7);
+  dc.up_stride = d3d_ft_arg(c, base, 8);
+  dc.up_vertex_bytes = (dc.min_index + dc.num_verts) * dc.up_stride;
+  gfx()->draw(*g_d3d_rt, d3d_state(), dc);
+  return 0;
+}
 
 D3D(CreateDevice, 6) {
+  g_d3d_rt = &rt;
   uint32_t pp = rt.arg(5);
   if (!(rt.arg(4) & 2)) g_x87_single = true;   // no D3DCREATE_FPU_PRESERVE
   uint32_t w = rt.g.at<uint32_t>(pp), h = rt.g.at<uint32_t>(pp + 4);
@@ -408,12 +525,24 @@ D3D(CreateDevice, 6) {
   gfx()->create_device(rt, w, h, windowed, ms, interval != 0x80000000u);
   splash_show();
   g_device = com_new(rt, "IDirect3DDevice9");
-  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetTexture",           ft_SetTexture,           12);
-  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetRenderState",       ft_SetRenderState,       12);
-  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetTextureStageState", ft_SetTextureStageState, 16);
-  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetSamplerState",      ft_SetSamplerState,      16);
-  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetIndices",           ft_SetIndices,            8);
-  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetStreamSource",      ft_SetStreamSource,      20);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetTexture",             ft_SetTexture,             12);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetRenderState",         ft_SetRenderState,         12);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetTextureStageState",   ft_SetTextureStageState,   16);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetSamplerState",        ft_SetSamplerState,        16);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetIndices",             ft_SetIndices,              8);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetStreamSource",        ft_SetStreamSource,        20);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetTransform",           ft_SetTransform,           12);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetMaterial",            ft_SetMaterial,             8);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetLight",               ft_SetLight,               12);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::LightEnable",            ft_LightEnable,            12);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetFVF",                 ft_SetFVF,                  8);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetVertexDeclaration",   ft_SetVertexDeclaration,    8);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetVertexShader",        ft_SetVertexShader,         8);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetPixelShader",         ft_SetPixelShader,          8);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::DrawPrimitive",          ft_DrawPrimitive,          16);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::DrawIndexedPrimitive",   ft_DrawIndexedPrimitive,   28);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::DrawPrimitiveUP",        ft_DrawPrimitiveUP,        20);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::DrawIndexedPrimitiveUP", ft_DrawIndexedPrimitiveUP, 36);
   rt.g.at<uint32_t>(rt.arg(6)) = g_device;
   return 0;
 });

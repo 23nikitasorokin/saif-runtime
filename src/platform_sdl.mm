@@ -177,18 +177,20 @@ static void fps_ui_create() {
   NSWindow* w = (NSWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
   if (!w) return;
   NSView* cv = w.contentView;
-  CGFloat W = 468, H = 24;
-  // Bottom-right corner of the game window.
+  CGFloat W = 220, H = 24;
+  // Bottom-right corner of the game window (width adapts cleanly to content on each update).
   g_fps_label = [[NSTextField alloc] initWithFrame:NSMakeRect(cv.bounds.size.width - W - 12, 12, W, H)];
   g_fps_label.editable = NO; g_fps_label.bordered = NO; g_fps_label.selectable = NO;
   g_fps_label.drawsBackground = YES;
-  g_fps_label.backgroundColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.65];
-  g_fps_label.textColor = [NSColor colorWithCalibratedRed:0.86 green:1.0 blue:0.86 alpha:1.0];
+  g_fps_label.backgroundColor = [NSColor colorWithCalibratedRed:0.06 green:0.08 blue:0.11 alpha:0.78];
+  g_fps_label.textColor = [NSColor colorWithCalibratedWhite:0.95 alpha:1.0];
   g_fps_label.alignment = NSTextAlignmentCenter;
-  g_fps_label.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
+  g_fps_label.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
   g_fps_label.wantsLayer = YES;
-  g_fps_label.layer.cornerRadius = 6;
-  g_fps_label.stringValue = [NSString stringWithFormat:@"Saif %s (%s)  %@", SAIF_VERSION, SAIF_GIT_HASH, current_input_layout_short()];
+  g_fps_label.layer.cornerRadius = 7;
+  g_fps_label.layer.borderWidth = 0.75;
+  g_fps_label.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor;
+  g_fps_label.stringValue = [NSString stringWithFormat:@"%@  ·  Saif %s (%s)", current_input_layout_short(), SAIF_VERSION, SAIF_GIT_HASH];
   g_fps_label.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
   [cv addSubview:g_fps_label positioned:NSWindowAbove relativeTo:nil];
 }
@@ -202,17 +204,62 @@ void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms) {
   float px = 0.f, py = 0.f, pz = 0.f;
   extern bool samp_player_pos(float& x, float& y, float& z);
   bool has_pos = samp_player_pos(px, py, pz);
-  NSString* txt;
-  if (has_pos && gpu_ms > 0.0f)
-    txt = [NSString stringWithFormat:@"%.0f FPS  %.1fms  GPU %.1fms  [%@]  (%.0f, %.0f, %.0f)", fps, frame_ms, gpu_ms, layout, px, py, pz];
-  else if (has_pos)
-    txt = [NSString stringWithFormat:@"%.0f FPS  %.1fms  [%@]  (%.0f, %.0f, %.0f)", fps, frame_ms, layout, px, py, pz];
-  else if (gpu_ms > 0.0f)
-    txt = [NSString stringWithFormat:@"%.0f FPS  %.1fms  GPU %.1fms  [%@]", fps, frame_ms, gpu_ms, layout];
-  else
-    txt = [NSString stringWithFormat:@"%.0f FPS  %.1fms  [%@]", fps, frame_ms, layout];
+
+  NSFont* fMed  = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+  NSFont* fSemi = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
+  NSFont* fBold = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightBold];
+  NSColor* cSep   = [NSColor colorWithCalibratedWhite:1.0 alpha:0.28];
+  NSColor* cLabel = [NSColor colorWithCalibratedWhite:1.0 alpha:0.48];
+  NSColor* cVal   = [NSColor colorWithCalibratedWhite:1.0 alpha:0.90];
+  NSColor* cPos   = [NSColor colorWithCalibratedRed:0.70 green:0.76 blue:0.84 alpha:0.78];
+  NSColor* cLang  = [layout isEqualToString:@"EN"]
+      ? [NSColor colorWithCalibratedRed:0.45 green:0.78 blue:1.00 alpha:1.0]
+      : [NSColor colorWithCalibratedRed:1.00 green:0.76 blue:0.38 alpha:1.0];
+  NSColor* cFps = (fps >= 90.0f)
+      ? [NSColor colorWithCalibratedRed:0.36 green:0.90 blue:0.60 alpha:1.0]
+      : (fps >= 60.0f)
+          ? [NSColor colorWithCalibratedRed:1.00 green:0.82 blue:0.40 alpha:1.0]
+          : [NSColor colorWithCalibratedRed:1.00 green:0.42 blue:0.42 alpha:1.0];
+
+  NSMutableAttributedString* attr = [[NSMutableAttributedString alloc] init];
+  auto append = [&](NSString* s, NSFont* f, NSColor* c) {
+    [attr appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:@{NSFontAttributeName: f, NSForegroundColorAttributeName: c}]];
+  };
+  auto sep = [&]() { append(@"  ·  ", fMed, cSep); };
+
+  // Language first for instant peripheral scan.
+  append(layout, fBold, cLang);
+  sep();
+  append([NSString stringWithFormat:@"%.0f", fps], fBold, cFps);
+  append(@" FPS", fMed, cLabel);
+  sep();
+  append([NSString stringWithFormat:@"%.1f", frame_ms], fSemi, cVal);
+  append(@" ms", fMed, cLabel);
+  if (gpu_ms > 0.0f) {
+    sep();
+    append(@"GPU ", fMed, cLabel);
+    append([NSString stringWithFormat:@"%.1f", gpu_ms], fSemi, cVal);
+    append(@" ms", fMed, cLabel);
+  }
+  if (has_pos) {
+    sep();
+    append([NSString stringWithFormat:@"%.0f, %.0f, %.0f", px, py, pz], fMed, cPos);
+  }
+
+  // Center vertically inside the pill.
+  NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+  ps.alignment = NSTextAlignmentCenter;
+  [attr addAttribute:NSParagraphStyleAttributeName value:ps range:NSMakeRange(0, attr.length)];
+  [attr addAttribute:NSBaselineOffsetAttributeName value:@(-0.5) range:NSMakeRange(0, attr.length)];
+
   dispatch_async(dispatch_get_main_queue(), ^{
-    if (g_fps_label) g_fps_label.stringValue = txt;
+    if (!g_fps_label || !g_fps_label.superview) return;
+    g_fps_label.attributedStringValue = attr;
+    CGFloat fitW = ceil([attr size].width) + 22.0;
+    if (fitW < 140.0) fitW = 140.0;
+    CGFloat fitH = 24.0;
+    CGFloat superW = g_fps_label.superview.bounds.size.width;
+    g_fps_label.frame = NSMakeRect(superW - fitW - 12.0, 12.0, fitW, fitH);
   });
 }
 void platform_draw_splash_label(uint8_t* rgba, int w, int h, const char* text) {

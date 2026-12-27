@@ -576,74 +576,81 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
   uint32_t* p = reinterpret_cast<uint32_t*>(base + arr_p);
   uint32_t n = *cnt_ptr;
 
-  // O(1) generation-stamped hash table for edge pair toggle (preserves exact swap-with-last array layout)
+  // O(1) tombstone-free backward-shift hash table + dense L1 edge list (flushed to guest p[] once at exit).
   static constexpr uint32_t kHashSize = 2048;
   static constexpr uint32_t kHashMask = kHashSize - 1;
   static uint32_t h_key[kHashSize];
   static uint16_t h_idx[kHashSize];
   static uint16_t h_gen[kHashSize];
+  static uint32_t l_edge[kHashSize];
+  static uint16_t l_slot[kHashSize];
   static uint16_t cur_gen = 0;
   if (++cur_gen == 0) { memset(h_gen, 0, sizeof h_gen); cur_gen = 1; }
   uint16_t gen = cur_gen;
-  auto h_insert = [&](uint32_t key, uint16_t idx) {
-    uint32_t s = (key * 2654435761u) >> 21;
-    while (h_gen[s & kHashMask] == gen) s++;
-    s &= kHashMask;
-    h_gen[s] = gen; h_key[s] = key; h_idx[s] = idx;
+  auto h_insert_new = [&](uint32_t ckey, uint32_t orig_edge, uint16_t idx) {
+    uint32_t slot = (ckey * 2654435761u) >> 21;
+    while (h_gen[slot & kHashMask] == gen) slot++;
+    slot &= kHashMask;
+    h_gen[slot] = gen; h_key[slot] = ckey; h_idx[slot] = idx;
+    l_edge[idx] = orig_edge; l_slot[idx] = uint16_t(slot);
   };
-  auto h_set_idx = [&](uint32_t key, uint16_t new_idx) {
-    uint32_t s = (key * 2654435761u) >> 21;
-    for (;;) {
-      s &= kHashMask;
-      if (h_gen[s] == gen && h_key[s] == key) { h_idx[s] = new_idx; return; }
-      s++;
-    }
-  };
-  auto toggle_one = [&](uint16_t a, uint16_t b) {
-    uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
-    uint32_t ckey = lo | (hi << 16);
-    uint32_t s = (ckey * 2654435761u) >> 21;
-    uint32_t first_tomb = kHashSize;
-    for (uint32_t probes = 0; probes < kHashSize; probes++) {
-      uint32_t slot = (s + probes) & kHashMask;
-      if (h_gen[slot] != gen) {
-        if (n < 65000) {
-          uint32_t ins = (first_tomb != kHashSize) ? first_tomb : slot;
-          p[n] = uint32_t(a) | (uint32_t(b) << 16);
-          h_gen[ins] = gen; h_key[ins] = ckey; h_idx[ins] = uint16_t(n);
-          n++;
-        }
-        return;
-      }
-      if (h_key[slot] == 0xffffffffu) {
-        if (first_tomb == kHashSize) first_tomb = slot;
-        continue;
-      }
-      if (h_key[slot] == ckey) {
-        uint32_t idx = h_idx[slot];
-        h_key[slot] = 0xffffffffu;   // tombstone (keep gen == cur_gen so probe chain stays intact)
-        if (n > 1 && idx != n - 1) {
-          uint32_t moved = p[n - 1];
-          p[idx] = moved;
-          uint16_t ma = uint16_t(moved), mb = uint16_t(moved >> 16);
-          uint32_t mlo = ma < mb ? ma : mb, mhi = ma < mb ? mb : ma;
-          h_set_idx(mlo | (mhi << 16), uint16_t(idx));
-        }
-        n--;
-        return;
-      }
-    }
-  };
-  auto seed_existing = [&]() {
+  bool use_hash = (n < 1024);
+  if (use_hash) {
     for (uint32_t k = 0; k < n; k++) {
       uint32_t e = p[k];
       uint16_t a = uint16_t(e), b = uint16_t(e >> 16);
       uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
-      h_insert(lo | (hi << 16), uint16_t(k));
+      h_insert_new(lo | (hi << 16), e, uint16_t(k));
+    }
+  }
+  auto toggle_one = [&](uint16_t a, uint16_t b) {
+    uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
+    uint32_t ckey = lo | (hi << 16);
+    uint32_t slot = ((ckey * 2654435761u) >> 21) & kHashMask;
+    while (h_gen[slot] == gen) {
+      if (h_key[slot] == ckey) {
+        uint32_t idx = h_idx[slot];
+        // Backward-shift deletion keeps probe chains tombstone-free and O(1).
+        uint32_t hole = slot;
+        uint32_t cur = (hole + 1) & kHashMask;
+        while (h_gen[cur] == gen) {
+          uint32_t home = ((h_key[cur] * 2654435761u) >> 21) & kHashMask;
+          // Shift cur back to hole if hole lies cyclically in [home, cur).
+          if ((cur >= home) ? (hole < home || hole >= cur) : (hole < home && hole >= cur)) {
+            cur = (cur + 1) & kHashMask;
+            continue;
+          }
+          h_key[hole] = h_key[cur];
+          uint16_t cidx = h_idx[cur];
+          h_idx[hole] = cidx;
+          l_slot[cidx] = uint16_t(hole);
+          hole = cur;
+          cur = (cur + 1) & kHashMask;
+        }
+        h_gen[hole] = 0;
+        n--;
+        if (idx != n) {
+          uint32_t moved = l_edge[n];
+          uint16_t mslot = l_slot[n];
+          l_edge[idx] = moved;
+          l_slot[idx] = mslot;
+          h_idx[mslot] = uint16_t(idx);
+        }
+        return;
+      }
+      slot = (slot + 1) & kHashMask;
+    }
+    if (n < 1792) {
+      uint32_t orig_edge = uint32_t(a) | (uint32_t(b) << 16);
+      h_gen[slot] = gen; h_key[slot] = ckey; h_idx[slot] = uint16_t(n);
+      l_edge[n] = orig_edge; l_slot[n] = uint16_t(slot);
+      n++;
+    } else if (use_hash) {
+      memcpy(p, l_edge, n * 4u);
+      use_hash = false;
+      p[n++] = uint32_t(a) | (uint32_t(b) << 16);
     }
   };
-  if (n > 0 && n < 1024) seed_existing();
-  bool use_hash = (n < 1024);
 
   auto toggle_linear = [&](uint16_t a, uint16_t b) {
     uint32_t k1 = uint32_t(a) | (uint32_t(b) << 16);
@@ -701,6 +708,7 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
     }
     tri_idx = i + 1;
   }
+  if (use_hash && n > 0) memcpy(p, l_edge, n * 4u);
   *cnt_ptr = uint16_t(n);
   memcpy(base + mesh_p + 0x0c, &num, 4);
   memcpy(base + orig_esp + 0x24, &tri_idx, 4);
@@ -1257,17 +1265,19 @@ static uint32_t ft_ShadowCopyQuads(Ctx* c, uint8_t* base) {
     for (uint32_t q = 0; q < batch; q++, src += 18, dst_i += 6, dst_v += 6 * 0x24u, idx = uint16_t(idx + 6)) {
       __builtin_prefetch(src + 36);
       __builtin_prefetch(dst_v + 432, 1);
-      uint64x2_t iv = {uint64_t(idx) | (uint64_t(uint16_t(idx + 1)) << 16) | (uint64_t(uint16_t(idx + 2)) << 32) | (uint64_t(uint16_t(idx + 3)) << 48), 0};
-      memcpy(dst_i, &iv, 8);
-      uint32_t i45 = uint32_t(uint16_t(idx + 4)) | (uint32_t(uint16_t(idx + 5)) << 16);
-      memcpy(dst_i + 4, &i45, 4);
-      uint8_t* dvp = dst_v;
-      for (int k = 0; k < 6; k++, dvp += 0x24) {
-        uint64_t xy; memcpy(&xy, src + k * 3, 8);
-        memcpy(dvp, &xy, 8);
-        memcpy(dvp + 8, src + k * 3 + 2, 4);
-        memcpy(dvp + 24, &color, 4);
-      }
+      dst_i[0] = idx;
+      dst_i[1] = uint16_t(idx + 1);
+      dst_i[2] = uint16_t(idx + 2);
+      dst_i[3] = uint16_t(idx + 3);
+      dst_i[4] = uint16_t(idx + 4);
+      dst_i[5] = uint16_t(idx + 5);
+      uint32_t* dv = reinterpret_cast<uint32_t*>(dst_v);
+      dv[0]  = src[0];  dv[1]  = src[1];  dv[2]  = src[2];  dv[6]  = color;
+      dv[9]  = src[3];  dv[10] = src[4];  dv[11] = src[5];  dv[15] = color;
+      dv[18] = src[6];  dv[19] = src[7];  dv[20] = src[8];  dv[24] = color;
+      dv[27] = src[9];  dv[28] = src[10]; dv[29] = src[11]; dv[33] = color;
+      dv[36] = src[12]; dv[37] = src[13]; dv[38] = src[14]; dv[42] = color;
+      dv[45] = src[15]; dv[46] = src[16]; dv[47] = src[17]; dv[51] = color;
     }
     edi_p += batch * 0x48u;
     nv += batch * 6u;

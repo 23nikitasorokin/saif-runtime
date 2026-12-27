@@ -287,6 +287,8 @@ void samp_tick(Runtime& rt) {
         static const uint8_t kObjFindOrig[14] = {0x53, 0x56, 0x57, 0x8b, 0x39, 0xba, 0x01, 0x00, 0x00, 0x00, 0x3b, 0xfa, 0x7c, 0x1d};
         if (!memcmp(site, kObjFindOrig, sizeof kObjFindOrig)) {
           uint32_t t = rt.make_thunk("saif", "SampObjFindByGtaPtr");
+          extern uint32_t ft_SampObjFindByGtaPtr(Ctx*, uint8_t*);
+          rt.register_fast_thunk(t, ft_SampObjFindByGtaPtr, 4);
           site[0] = 0xe9;
           int32_t rel = int32_t(t - (0x300129d0 + 5));
           memcpy(site + 1, &rel, 4);

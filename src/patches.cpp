@@ -190,6 +190,44 @@ static uint32_t ft_Multiply3x3VecMat(Ctx* c, uint8_t* base) {
   out[0] = ox; out[1] = oy; out[2] = oz;
   return out_p;
 }
+uint32_t ft_SampObjFindByGtaPtr(Ctx* c, uint8_t* base) {
+  uint32_t pool = c->r[1];   // ECX
+  uint32_t ent = ft_arg(c, base, 0);
+  if (pool < 0x10000) return 0;
+  int32_t max_idx; memcpy(&max_idx, base + pool, 4);
+  if (max_idx < 1) return 0;
+  if (max_idx > 2048) max_idx = 2048;
+  const uint32_t* objs = reinterpret_cast<const uint32_t*>(base + pool + 0xfa4);
+  static uint16_t cache_idx[64] = {};
+  uint32_t slot = (ent >> 4) & 63;
+  uint32_t ci = cache_idx[slot];
+  if (ci >= 1 && int32_t(ci) <= max_idx) {
+    uint32_t obj = objs[ci];
+    uint32_t ep;
+    if (obj > 0x10000) { memcpy(&ep, base + obj + 0x40, 4); if (ep == ent) return obj; }
+  }
+  for (int32_t i = 1; i <= max_idx; i++) {
+    uint32_t obj = objs[i];
+    if (obj > 0x10000) {
+      uint32_t ep; memcpy(&ep, base + obj + 0x40, 4);
+      if (ep == ent) { cache_idx[slot] = uint16_t(i); return obj; }
+    }
+  }
+  return 0;
+}
+static uint32_t ft_StrICmp(Ctx* c, uint8_t* base) {
+  uint32_t pa = ft_arg(c, base, 0), pb = ft_arg(c, base, 1);
+  if (pa < 0x10000 || pb < 0x10000) return 0;
+  const uint8_t* a = base + pa; const uint8_t* b = base + pb;
+  for (;; a++, b++) {
+    uint8_t x = *a, y = *b;
+    if (x != y) {
+      uint8_t lx = uint8_t(x - 'A') < 26 ? x + 0x20 : x, ly = uint8_t(y - 'A') < 26 ? y + 0x20 : y;
+      if (lx != ly) return lx < ly ? uint32_t(-1) : 1;
+    }
+    if (!x) return 0;
+  }
+}
 static uint32_t ft_EdgeToggle3(Ctx* c, uint8_t* base) {
   uint32_t orig_esp = c->r[4] + 4;
   uint32_t arr; memcpy(&arr, base + orig_esp + 0x54, 4);
@@ -597,6 +635,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x82abc0);
     if (!memcmp(m, cmp_fn, sizeof cmp_fn)) {
       uint32_t t = rt.make_thunk("saif", "StrICmp");
+      rt.register_fast_thunk(t, ft_StrICmp, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x82abc0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] stricmp intrinsic: bytes differ, not applied\n");
   }

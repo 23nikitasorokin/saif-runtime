@@ -360,6 +360,43 @@ static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const 
   auto simple = [](const Elem& e, bool color) { return e.type == 255 || (color ? e.type == 4 : (e.type >= 1 && e.type <= 3)); };
   const bool pos_ok = (l.pos.type == 2 || l.pos.type == 3);
   const bool nrm_ok = (l.nrm.type == 2 || l.nrm.type == 3);
+  if (l.pos.type == 3 && l.nrm.type == 255 && l.col.type == 4 && l.uv[1].type == 255 && l.uv[2].type == 255 && l.uv[3].type == 255 &&
+      (l.uv[0].type >= 1 && l.uv[0].type <= 3) && (l.spec.type == 4 || l.spec.type == 255)) {
+    // Fast NEON path for XYZRHW 2D UI/HUD/chat/nametags/radar (pos float4 + col + optional spec + uv0)
+    const uint8_t* pp = vsrc[l.pos.stream] + size_t(first) * vstr[l.pos.stream] + l.pos.off;
+    const uint8_t* cp = vsrc[l.col.stream] + size_t(first) * vstr[l.col.stream] + l.col.off;
+    const uint8_t* u0 = vsrc[l.uv[0].stream] + size_t(first) * vstr[l.uv[0].stream] + l.uv[0].off;
+    const uint32_t pst = vstr[l.pos.stream], cst = vstr[l.col.stream], u0st = vstr[l.uv[0].stream];
+    const uint32x4_t zero = vdupq_n_u32(0);
+    if (l.spec.type == 4) {
+      const uint8_t* sp = vsrc[l.spec.stream] + size_t(first) * vstr[l.spec.stream] + l.spec.off;
+      const uint32_t sst = vstr[l.spec.stream];
+      for (uint32_t i = 0; i < count; i++, pp += pst, cp += cst, sp += sst, u0 += u0st) {
+        uint32_t p0, p1, p2, p3, c0, s0, ua, ub;
+        memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4); memcpy(&p3, pp + 12, 4);
+        memcpy(&c0, cp, 4); memcpy(&s0, sp, 4); memcpy(&ua, u0, 4); memcpy(&ub, u0 + 4, 4);
+        uint32_t* w = reinterpret_cast<uint32_t*>(&out[i]);
+        vst1q_u32(w + 0,  ((uint32x4_t){p0, p1, p2, p3}));
+        vst1q_u32(w + 4,  zero);
+        vst1q_u32(w + 8,  ((uint32x4_t){c0, s0, 0,  0}));
+        vst1q_u32(w + 12, ((uint32x4_t){ua, ub, 0,  0}));
+        vst1q_u32(w + 16, zero);
+      }
+    } else {
+      for (uint32_t i = 0; i < count; i++, pp += pst, cp += cst, u0 += u0st) {
+        uint32_t p0, p1, p2, p3, c0, ua, ub;
+        memcpy(&p0, pp, 4); memcpy(&p1, pp + 4, 4); memcpy(&p2, pp + 8, 4); memcpy(&p3, pp + 12, 4);
+        memcpy(&c0, cp, 4); memcpy(&ua, u0, 4); memcpy(&ub, u0 + 4, 4);
+        uint32_t* w = reinterpret_cast<uint32_t*>(&out[i]);
+        vst1q_u32(w + 0,  ((uint32x4_t){p0, p1, p2, p3}));
+        vst1q_u32(w + 4,  zero);
+        vst1q_u32(w + 8,  ((uint32x4_t){c0, 0,  0,  0}));
+        vst1q_u32(w + 12, ((uint32x4_t){ua, ub, 0,  0}));
+        vst1q_u32(w + 16, zero);
+      }
+    }
+    return;
+  }
   if (pos_ok && l.spec.type == 255 && l.uv[2].type == 255 && l.uv[3].type == 255) {
     const bool uv0_ok = l.uv[0].type >= 1 && l.uv[0].type <= 3;
     const bool uv1_ok = l.uv[1].type >= 1 && l.uv[1].type <= 3;

@@ -340,6 +340,23 @@ static uint32_t ft_TestSphereTriangle(Ctx* c, uint8_t* base) {
   }
   return (dist < r) ? 1u : 0u;
 }
+static uint32_t ft_ProcessLineTriPrecheck(Ctx* c, uint8_t* base) {
+  uint32_t line_p  = ft_arg(c, base, 1);
+  uint32_t plane_p = ft_arg(c, base, 4);
+  if (line_p < 0x10000 || plane_p < 0x10000) return 1u;
+  const int16_t* pl = reinterpret_cast<const int16_t*>(base + plane_p);
+  const float* ln = reinterpret_cast<const float*>(base + line_p);
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  constexpr float kInv128  = 1.0f / 128.0f;
+  float nx = float(pl[0]) * kInv4096;
+  float ny = float(pl[1]) * kInv4096;
+  float nz = float(pl[2]) * kInv4096;
+  float d  = float(pl[3]) * kInv128;
+  float d0 = ((nx * ln[0] + ny * ln[1]) + nz * ln[2]) - d;
+  float d1 = ((nz * ln[6] + ny * ln[5]) + nx * ln[4]) - d;
+  if (d0 * d1 > 0.0f && fabsf(d0) > 1e-5f && fabsf(d1) > 1e-5f) return 0u;
+  return 1u;
+}
 static uint32_t ft_Control87(Ctx* c, uint8_t* base) {
   static uint16_t s_cw = 0x037f;   // default x87 CW
   uint32_t new_val = ft_arg(c, base, 0);
@@ -463,14 +480,16 @@ static uint32_t ft_EntityGetIsTouching(Ctx* c, uint8_t* base) {
   return ((dz * dz + dy * dy + dx * dx) <= (rsum * rsum)) ? 1u : 0u;
 }
 static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
-  uint32_t orig_esp = c->r[4] + 4;   // esp before `call thunk`
+  // Called via stub: push esi; push ebx; call thunk; add esp,8; jmp 0x7100ff
+  // (fast_thunk only flushes r[0,1,4,5] to Ctx; reading live ebx/esi from stack avoids stale Ctx values!)
+  uint32_t ext_off = ft_arg(c, base, 0);  // live EBX
+  uint32_t mesh_p  = ft_arg(c, base, 1);  // live ESI
+  uint32_t orig_esp = c->r[4] + 12;       // esp before `push esi; push ebx; call thunk`
   uint32_t arr_p; memcpy(&arr_p, base + orig_esp + 0x54, 4);
   if (arr_p < 0x10000) return 0u;
   c->r[5] = arr_p;   // EBP = arr_p (expected at 0x7100ff)
   uint32_t geom_p; memcpy(&geom_p, base + orig_esp + 0x68, 4);
   uint32_t verts_p; memcpy(&verts_p, base + orig_esp + 0x70, 4);
-  uint32_t mesh_p = c->r[6];   // ESI
-  uint32_t ext_off = c->r[3];  // EBX
   if (geom_p < 0x10000 || verts_p < 0x10000 || mesh_p < 0x10000) return 0u;
   uint32_t tris_p; memcpy(&tris_p, base + geom_p + 0x2c, 4);
   if (tris_p < 0x10000) return 0u;
@@ -926,6 +945,10 @@ API("saif", GetAnimBlock, -1) {
   return 0;
 });
 
+API("saif", ProcessLineTriFullPrecheck, 0) {
+  return 1;
+});
+
 API("saif", Control87, 0) {
   return 0x037f;
 });
@@ -982,11 +1005,19 @@ void apply_guest_patches(Runtime& rt) {
     static const uint8_t sv_orig[11] = {0x8b, 0x7c, 0x24, 0x70, 0x8d, 0xa4, 0x24, 0x00, 0x00, 0x00, 0x00};
     uint8_t* m = rt.g.ptr(0x70fd25);
     if (!memcmp(m, sv_orig, sizeof sv_orig)) {
-      uint32_t t = rt.make_thunk("saif", "ShadowVolumeLoop");
-      rt.register_fast_thunk(t, ft_ShadowVolumeLoop, 0);
-      m[0] = 0xe8; int32_t r0 = int32_t(t - (0x70fd25u + 5)); memcpy(m + 1, &r0, 4);
-      m[5] = 0xe9; int32_t r1 = int32_t(0x7100ffu - (0x70fd25u + 10)); memcpy(m + 6, &r1, 4);
-      m[10] = 0x90;
+      uint32_t cur = rt.g.heap_alloc(0x40);
+      if (cur) {
+        uint32_t t = rt.make_thunk("saif", "ShadowVolumeLoop");
+        rt.register_fast_thunk(t, ft_ShadowVolumeLoop, 0);
+        uint8_t* s = rt.g.ptr(cur);
+        // push esi (56); push ebx (53); call t (e8 r0); add esp,8 (83 c4 08); jmp 0x7100ff (e9 r1)
+        s[0] = 0x56; s[1] = 0x53;
+        s[2] = 0xe8; int32_t r0 = int32_t(t - (cur + 7)); memcpy(s + 3, &r0, 4);
+        s[7] = 0x83; s[8] = 0xc4; s[9] = 0x08;
+        s[10] = 0xe9; int32_t r1 = int32_t(0x7100ffu - (cur + 15)); memcpy(s + 11, &r1, 4);
+        m[0] = 0xe9; int32_t rj = int32_t(cur - (0x70fd25u + 5)); memcpy(m + 1, &rj, 4);
+        memset(m + 5, 0x90, 6);
+      }
     } else fprintf(stderr, "[patch] ShadowVolumeLoop intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
@@ -1121,6 +1152,25 @@ void apply_guest_patches(Runtime& rt) {
       ml[5] = 0x90; ml[6] = 0x90;
     } else {
       fprintf(stderr, "[patch] TestLineTriangle intrinsic: bytes differ, not applied\n");
+    }
+    static const uint8_t pl_fn[] = {0x83, 0xec, 0x44, 0x8b, 0x4c, 0x24, 0x54};   // sub esp,0x44; mov ecx,[esp+0x54]
+    uint8_t* mpl = rt.g.ptr(0x4140f0);
+    if (!memcmp(mpl, pl_fn, sizeof pl_fn)) {
+      uint32_t cur = rt.g.heap_alloc(0x100);
+      if (cur) {
+        uint32_t t = rt.make_thunk("saif", "ProcessLineTriFullPrecheck");
+        rt.register_fast_thunk(t, ft_ProcessLineTriPrecheck, 0);
+        uint8_t* s = rt.g.ptr(cur);
+        // call t; test al,al; jne +1; ret; sub esp,0x44; mov ecx,[esp+0x54]; jmp 0x4140f7
+        s[0] = 0xe8; int32_t r0 = int32_t(t - (cur + 5)); memcpy(s + 1, &r0, 4);
+        s[5] = 0x84; s[6] = 0xc0; s[7] = 0x75; s[8] = 0x01; s[9] = 0xc3;
+        memcpy(s + 10, pl_fn, 7);
+        s[17] = 0xe9; int32_t r1 = int32_t(0x4140f7u - (cur + 22)); memcpy(s + 18, &r1, 4);
+        mpl[0] = 0xe9; int32_t rj = int32_t(cur - (0x4140f0u + 5)); memcpy(mpl + 1, &rj, 4);
+        mpl[5] = 0x90; mpl[6] = 0x90;
+      }
+    } else {
+      fprintf(stderr, "[patch] ProcessLineTriFullPrecheck intrinsic: bytes differ, not applied\n");
     }
     static const uint8_t cw_fn[] = {0x55, 0x8b, 0xec, 0x51, 0x9b, 0xd9, 0x7d, 0xfc};   // push ebp; mov ebp,esp; push ecx; fstcw [ebp-4]
     uint8_t* mc = rt.g.ptr(0x82e8a7);

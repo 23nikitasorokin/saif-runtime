@@ -946,6 +946,7 @@ struct MetalGfx : Gfx {
   }
 
   void* pass_raw() {
+    if (enc) return (__bridge void*)enc;
     return (__bridge void*)pass();
   }
   id<MTLRenderCommandEncoder> pass() {
@@ -978,6 +979,13 @@ struct MetalGfx : Gfx {
   }
 
   void* get_texture_raw(Runtime& rt, uint32_t id) {
+    // True zero-ARC fast path: return the owned pointer stored in textures[id] directly without
+    // passing through get_texture()'s autoreleased return value (~500k+ draws/5s).
+    const D3DObj& o = d3d_obj(id);
+    if (o.kind == D3DObj::Texture && !o.is_rt && id < textures.size()) {
+      const Tex& t = textures[id];
+      if (t.t && t.version == o.version) return (__bridge void*)t.t;
+    }
     return (__bridge void*)get_texture(rt, id);
   }
   id<MTLTexture> get_texture(Runtime& rt, uint32_t id) {

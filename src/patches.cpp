@@ -241,6 +241,38 @@ static uint32_t ft_StrICmp(Ctx* c, uint8_t* base) {
     if (!x) return 0;
   }
 }
+static uint32_t ft_TestSphereTriPrecheck(Ctx* c, uint8_t* base) {
+  uint32_t sphere_p = ft_arg(c, base, 1);
+  uint32_t plane_p  = ft_arg(c, base, 4);
+  if (sphere_p < 0x10000 || plane_p < 0x10000) return 1;
+  const int16_t* pl = reinterpret_cast<const int16_t*>(base + plane_p);
+  const float* sp = reinterpret_cast<const float*>(base + sphere_p);
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  constexpr float kInv128  = 1.0f / 128.0f;
+  float nx = float(pl[0]) * kInv4096;
+  float ny = float(pl[1]) * kInv4096;
+  float nz = float(pl[2]) * kInv4096;
+  float d  = float(pl[3]) * kInv128;
+  float dist = ((nx * sp[0] + nz * sp[2]) + ny * sp[1]) - d;
+  return (fabsf(dist) > sp[3] + 1e-5f) ? 0u : 1u;
+}
+static uint32_t ft_ProcessLineTriPrecheck(Ctx* c, uint8_t* base) {
+  uint32_t line_p  = ft_arg(c, base, 1);
+  uint32_t plane_p = ft_arg(c, base, 4);
+  if (line_p < 0x10000 || plane_p < 0x10000) return 1;
+  const int16_t* pl = reinterpret_cast<const int16_t*>(base + plane_p);
+  const float* ln = reinterpret_cast<const float*>(base + line_p);
+  constexpr float kInv4096 = 1.0f / 4096.0f;
+  constexpr float kInv128  = 1.0f / 128.0f;
+  float nx = float(pl[0]) * kInv4096;
+  float ny = float(pl[1]) * kInv4096;
+  float nz = float(pl[2]) * kInv4096;
+  float d  = float(pl[3]) * kInv128;
+  float d0 = ((nx * ln[0] + ny * ln[1]) + nz * ln[2]) - d;
+  float d1 = ((nz * ln[6] + ny * ln[5]) + nx * ln[4]) - d;
+  if (d0 * d1 > 0.0f && fabsf(d0) > 1e-5f && fabsf(d1) > 1e-5f) return 0u;
+  return 1u;
+}
 static uint32_t ft_EdgeToggle3(Ctx* c, uint8_t* base) {
   uint32_t orig_esp = c->r[4] + 4;
   uint32_t arr; memcpy(&arr, base + orig_esp + 0x54, 4);
@@ -537,6 +569,14 @@ API("saif", GetAnimBlock, -1) {
   return 0;
 });
 
+API("saif", TestSphereTriPrecheck, 0) {
+  return 1;
+});
+
+API("saif", ProcessLineTriPrecheck, 0) {
+  return 1;
+});
+
 struct GuestPatch { uint32_t va; std::vector<uint8_t> expect, replace; const char* what; };
 
 void apply_guest_patches(Runtime& rt) {
@@ -671,6 +711,50 @@ void apply_guest_patches(Runtime& rt) {
       uint32_t t = rt.make_thunk("saif", "GetAnimBlock");
       m[0] = 0xe9; uint32_t rel = t - (0x4d3945 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] anim block lookup intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t sphere_fn[] = {0x90, 0xe9, 0xd1, 0xae, 0xfe, 0xff};   // nop; jmp 0x401487 (sub esp,0xc8; jmp 0x4165b6)
+    static const uint8_t line_fn[]   = {0x83, 0xec, 0x28, 0x8b, 0x54, 0x24, 0x38};   // sub esp,0x28; mov edx,[esp+0x38]
+    uint8_t* ms = rt.g.ptr(0x4165b0);
+    uint8_t* ml = rt.g.ptr(0x413ac0);
+    bool do_s = !memcmp(ms, sphere_fn, sizeof sphere_fn);
+    bool do_l = !memcmp(ml, line_fn, sizeof line_fn);
+    if (do_s || do_l) {
+      // Use heap_alloc instead of virtual_alloc so vm_top_ stays at 0x30000000 for samp.dll!
+      uint32_t page = rt.g.heap_alloc(0x100);
+      uint32_t cur = page;
+      if (do_s && page) {
+        uint32_t t = rt.make_thunk("saif", "TestSphereTriPrecheck");
+        rt.register_fast_thunk(t, ft_TestSphereTriPrecheck, 0);
+        uint8_t* s = rt.g.ptr(cur);
+        // call t; test al,al; jne +1; ret; sub esp,0xc8; jmp 0x4165b6
+        s[0] = 0xe8; int32_t r0 = int32_t(t - (cur + 5)); memcpy(s + 1, &r0, 4);
+        s[5] = 0x84; s[6] = 0xc0; s[7] = 0x75; s[8] = 0x01; s[9] = 0xc3;
+        s[10] = 0x81; s[11] = 0xec; uint32_t imm = 0xc8; memcpy(s + 12, &imm, 4);
+        s[16] = 0xe9; int32_t r1 = int32_t(0x4165b6u - (cur + 21)); memcpy(s + 17, &r1, 4);
+        ms[0] = 0xe9; int32_t rj = int32_t(cur - (0x4165b0u + 5)); memcpy(ms + 1, &rj, 4);
+        ms[5] = 0x90;
+        cur += 32;
+      } else if (!do_s) {
+        fprintf(stderr, "[patch] TestSphereTriPrecheck intrinsic: bytes differ, not applied\n");
+      }
+      if (do_l && page) {
+        uint32_t t = rt.make_thunk("saif", "ProcessLineTriPrecheck");
+        rt.register_fast_thunk(t, ft_ProcessLineTriPrecheck, 0);
+        uint8_t* s = rt.g.ptr(cur);
+        // call t; test al,al; jne +1; ret; sub esp,0x28; mov edx,[esp+0x38]; jmp 0x413ac7
+        s[0] = 0xe8; int32_t r0 = int32_t(t - (cur + 5)); memcpy(s + 1, &r0, 4);
+        s[5] = 0x84; s[6] = 0xc0; s[7] = 0x75; s[8] = 0x01; s[9] = 0xc3;
+        static const uint8_t pro[7] = {0x83, 0xec, 0x28, 0x8b, 0x54, 0x24, 0x38};
+        memcpy(s + 10, pro, 7);
+        s[17] = 0xe9; int32_t r1 = int32_t(0x413ac7u - (cur + 22)); memcpy(s + 18, &r1, 4);
+        ml[0] = 0xe9; int32_t rj = int32_t(cur - (0x413ac0u + 5)); memcpy(ml + 1, &rj, 4);
+        ml[5] = 0x90; ml[6] = 0x90;
+        cur += 32;
+      } else if (!do_l) {
+        fprintf(stderr, "[patch] ProcessLineTriPrecheck intrinsic: bytes differ, not applied\n");
+      }
+    }
   }
   for (auto& p : patches) {
     uint8_t* m = rt.g.ptr(p.va);

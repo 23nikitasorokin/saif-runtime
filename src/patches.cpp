@@ -620,7 +620,7 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
   float* out = reinterpret_cast<float*>(base + out_p);
   const uint8_t* tris = base + tris_p;
   const uint8_t* verts = base + verts_p;
-  const uint8_t* ext_verts = base + verts_p + ext_off;
+  const uint8_t* ext_verts = base + ext_off;
 
   for (int32_t i = tri_idx; i < tri_cnt; i++) {
     const uint16_t* t = reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8);
@@ -639,14 +639,14 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
     const float* ev2 = reinterpret_cast<const float*>(ext_verts + i2 * 12);
     if (dot >= 0.0f) {
       if (use_hash && n < 1024) {
-        toggle_one(uint16_t(i0), uint16_t(i2));
-        toggle_one(uint16_t(i2), uint16_t(i1));
-        toggle_one(uint16_t(i1), uint16_t(i0));
+        toggle_one(uint16_t(i0), uint16_t(i1));
+        toggle_one(uint16_t(i1), uint16_t(i2));
+        toggle_one(uint16_t(i2), uint16_t(i0));
       } else {
         use_hash = false;
-        toggle_linear(uint16_t(i0), uint16_t(i2));
-        toggle_linear(uint16_t(i2), uint16_t(i1));
-        toggle_linear(uint16_t(i1), uint16_t(i0));
+        toggle_linear(uint16_t(i0), uint16_t(i1));
+        toggle_linear(uint16_t(i1), uint16_t(i2));
+        toggle_linear(uint16_t(i2), uint16_t(i0));
       }
       if (num + 3 >= cap) { tri_idx = i; break; }
       float* dst = out + num * 3;

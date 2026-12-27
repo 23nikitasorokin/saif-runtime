@@ -450,18 +450,19 @@ struct Tr {
         auto ft = no_fast ? j.rt_.fast_thunks.end() : j.rt_.fast_thunks.find(t->target);
         if (ft != j.rt_.fast_thunks.end() && ft->second.fn) {
           // Direct leaf call: bypasses exit_stub_/Jit::run/on_thunk/std::function completely.
-          a.stp_w(19, 20, XCTX, 0); a.stp_w(21, 22, XCTX, 8); a.stp_w(23, 24, XCTX, 16); a.stp_w(25, 26, XCTX, 24);
+          // AAPCS64 preserves callee-saved x19..x28 across blr; registered fast_thunks only touch r[0,1,4,5] (eax,ecx,esp,ebp).
+          a.stp_w(19, 20, XCTX, 0); a.stp_w(23, 24, XCTX, 16);
           a.mrs_nzcv(16); a.str_w_i(16, XCTX, O_NZCV);
           a.mov_r(0, XCTX, true);
           a.mov_r(1, XB, true);
           a.mov_imm64(16, uint64_t(uintptr_t(ft->second.fn)));
           a.blr(16);
-          a.ldp_w(19, 20, XCTX, 0); a.ldp_w(21, 22, XCTX, 8); a.ldp_w(23, 24, XCTX, 16); a.ldp_w(25, 26, XCTX, 24);
+          a.ldp_w(23, 24, XCTX, 16);
           a.mov_r(19, 0);                                     // EAX = return value
           a.add_r(16, XB, 23, false, 0, 0, true);             // x16 = guest_base + ESP
           a.ldr_w_i(9, 16, 0);                                // w9 = return guest EIP
           a.add_imm(23, 23, 4u + ft->second.pop);             // ESP += 4 + pop_bytes
-          goto_dispatch_eip_reg(9);
+          goto_dispatch_eip_reg(9, false);
         } else {
           emit_unresolved_stub(t->target);
         }
@@ -2009,13 +2010,14 @@ void Jit::install_fast_thunk(uint32_t addr, const FastThunk& ft) {
   uint8_t* code = fast_cache_ + fast_used_;
   write_begin();
   A64 a; a.reset(code, 256);
-  a.stp_w(19, 20, XCTX, 0); a.stp_w(21, 22, XCTX, 8); a.stp_w(23, 24, XCTX, 16); a.stp_w(25, 26, XCTX, 24);
+  // AAPCS64 preserves callee-saved x19..x28 across blr; registered fast_thunks only touch r[0,1,4,5] (eax,ecx,esp,ebp).
+  a.stp_w(19, 20, XCTX, 0); a.stp_w(23, 24, XCTX, 16);
   a.mrs_nzcv(16); a.str_w_i(16, XCTX, O_NZCV);
   a.mov_r(0, XCTX, true);
   a.mov_r(1, XB, true);
   a.mov_imm64(16, uint64_t(uintptr_t(ft.fn)));
   a.blr(16);
-  a.ldp_w(19, 20, XCTX, 0); a.ldp_w(21, 22, XCTX, 8); a.ldp_w(23, 24, XCTX, 16); a.ldp_w(25, 26, XCTX, 24);
+  a.ldp_w(23, 24, XCTX, 16);
   a.mov_r(19, 0);
   a.add_r(16, XB, 23, false, 0, 0, true);
   a.ldr_w_i(9, 16, 0);

@@ -650,6 +650,9 @@ struct MetalGfx : Gfx {
     }
   } eimp;
 
+  // Static pre-expanded index buffer for non-indexed D3DPT_TRIANGLEFAN draws (kills ~20% dynamic-path churn in crowds).
+  static constexpr uint32_t kFanMaxPrims = 256;
+  id<MTLBuffer> fan_ib = nil;
   // per-frame vertex/uniform ring (triple buffered)
   static constexpr size_t kPool = 32u << 20;
   id<MTLBuffer> pool[3] = {nil, nil, nil};
@@ -858,6 +861,9 @@ struct MetalGfx : Gfx {
         pool[i] = [dev newBufferWithLength:kPool options:MTLResourceStorageModeShared];
         pool_ptr[i] = (uint8_t*)pool[i].contents;
       }
+      fan_ib = [dev newBufferWithLength:kFanMaxPrims * 3 * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+      uint16_t* fi = (uint16_t*)fan_ib.contents;
+      for (uint32_t i = 0; i < kFanMaxPrims; i++) { fi[i * 3] = 0; fi[i * 3 + 1] = uint16_t(i + 1); fi[i * 3 + 2] = uint16_t(i + 2); }
       fprintf(stderr, "[metal] device %s\n", dev.name.UTF8String);
     }
     resize(W, H);
@@ -1698,8 +1704,9 @@ struct MetalGfx : Gfx {
     bool indexed_draw = false, idx32 = ib32; uint32_t draw_count = icount; int32_t base_vtx = 0;
 
     // Static path: vertex buffers are converted once into a cached HVtx array and updated per locked range; the guest index buffer is mirrored
-    // the same way and drawn from directly.
-    bool stat = !dc.up_vertices && !fan && dc.base_vertex >= 0;
+    // the same way and drawn from directly. Non-indexed triangle fans (<= kFanMaxPrims) reuse the prebuilt static fan_ib.
+    const bool fan_fast = fan && !dc.indexed && n <= kFanMaxPrims && fan_ib != nil;
+    bool stat = !dc.up_vertices && (!fan || fan_fast) && dc.base_vertex >= 0;
     if (!stat) sf[0]++;
     if (stat) {
       for (uint32_t um = used; um && stat; um &= um - 1) { uint32_t s = __builtin_ctz(um); D3DObj& vb = d3d_obj(st.streams[s].vb); if (vb.dyn_locks || vb.churn >= 8) { stat = false; sf[1]++; } }
@@ -1786,7 +1793,11 @@ struct MetalGfx : Gfx {
           if ((strip && ie.restart) || uint64_t(dc.start_index + icount) * isz > ib->size) ok = false;
           else { ibuf = ie.buf; ioff = size_t(dc.start_index) * isz; }
         }
-        if (ok) { vbuf = ent->buf; indexed_draw = dc.indexed; voff = dc.indexed ? size_t(dc.base_vertex) * sizeof(HVtx) : 0; }
+        if (ok) {
+          vbuf = ent->buf;
+          if (fan_fast) { ibuf = fan_ib; ioff = 0; idx32 = false; indexed_draw = true; draw_count = n * 3; base_vtx = int32_t(dc.base_vertex); voff = 0; }
+          else { indexed_draw = dc.indexed; voff = dc.indexed ? size_t(dc.base_vertex) * sizeof(HVtx) : 0; }
+        }
         else { stat = false; sf[5]++; if (!dc.indexed) sf[6]++; }
       }
     }
@@ -1840,12 +1851,17 @@ struct MetalGfx : Gfx {
         base_vtx = int32_t(int64_t(dc.base_vertex) - int64_t(lo));
       } else if (fan) {
         indexed_draw = true;
-        bool wide = nvert > 65535;
-        uint8_t* ip = ring_alloc_fast(size_t(n) * 3 * (wide ? 4 : 2), &ibuf_raw, &ioff);
-        ibuf = (__bridge id<MTLBuffer>)ibuf_raw;
-        auto put = [&](uint32_t i, uint32_t v) { if (wide) ((uint32_t*)ip)[i] = v; else ((uint16_t*)ip)[i] = uint16_t(v); };
-        for (uint32_t i = 0; i < n; i++) { put(i * 3, dc.indexed ? src_index(0) - lo : 0); put(i * 3 + 1, dc.indexed ? src_index(i + 1) - lo : i + 1); put(i * 3 + 2, dc.indexed ? src_index(i + 2) - lo : i + 2); }
-        draw_count = n * 3; idx32 = wide;
+        draw_count = n * 3;
+        if (!dc.indexed && n <= kFanMaxPrims && fan_ib) {
+          ibuf = fan_ib; ioff = 0; idx32 = false; base_vtx = 0;
+        } else {
+          bool wide = nvert > 65535;
+          uint8_t* ip = ring_alloc_fast(size_t(n) * 3 * (wide ? 4 : 2), &ibuf_raw, &ioff);
+          ibuf = (__bridge id<MTLBuffer>)ibuf_raw;
+          auto put = [&](uint32_t i, uint32_t v) { if (wide) ((uint32_t*)ip)[i] = v; else ((uint16_t*)ip)[i] = uint16_t(v); };
+          for (uint32_t i = 0; i < n; i++) { put(i * 3, dc.indexed ? src_index(0) - lo : 0); put(i * 3 + 1, dc.indexed ? src_index(i + 1) - lo : i + 1); put(i * 3 + 2, dc.indexed ? src_index(i + 2) - lo : i + 2); }
+          idx32 = wide;
+        }
       }
     }
     if (!frame_pool) frame_pool = objc_autoreleasePoolPush();

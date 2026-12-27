@@ -98,7 +98,8 @@ struct Runtime {
   std::map<uint32_t, ApiDef> thunks;
   std::vector<ApiDef*> thunk_fast_;   // thunk index ((addr - kThunkBase) / 16) -> its ApiDef (map nodes are stable); filled lazily by on_thunk
   std::unordered_map<uint32_t, FastThunk> fast_thunks;   // direct JIT->C++ leaf thunks (skip Jit::run/on_thunk completely)
-  void register_fast_thunk(uint32_t addr, FastThunkFn fn, uint32_t pop_bytes) { fast_thunks[addr] = FastThunk{fn, pop_bytes}; }
+  void register_fast_thunk(uint32_t addr, FastThunkFn fn, uint32_t pop_bytes);
+  void register_fast_thunk_by_name(const char* name, FastThunkFn fn, uint32_t pop_bytes);
   std::vector<std::unique_ptr<Thread>> threads;
   Thread* cur = nullptr;
   bool exiting = false;

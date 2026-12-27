@@ -50,6 +50,21 @@ uint32_t Runtime::make_thunk(const std::string& dll, const std::string& name) {
   return a;
 }
 
+void Runtime::register_fast_thunk(uint32_t addr, FastThunkFn fn, uint32_t pop_bytes) {
+  FastThunk ft{fn, pop_bytes};
+  fast_thunks[addr] = ft;
+  if (jit) jit->install_fast_thunk(addr, ft);
+}
+
+void Runtime::register_fast_thunk_by_name(const char* name, FastThunkFn fn, uint32_t pop_bytes) {
+  for (auto& [a, def] : thunks) {
+    if (def.name == name) {
+      register_fast_thunk(a, fn, pop_bytes);
+      return;
+    }
+  }
+}
+
 static bool hook_mem_invalid(uc_engine*, uc_mem_type type, uint64_t addr, int size, int64_t, void*) {
   fprintf(stderr, "[mem] invalid access type=%d addr=0x%llx size=%d\n", type, (unsigned long long)addr, size);
   return false;

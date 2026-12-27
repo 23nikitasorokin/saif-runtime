@@ -14,6 +14,7 @@
 namespace gta {
 
 struct Runtime;
+struct FastThunk;
 struct Thread;
 
 // D3D9 CreateDevice without D3DCREATE_FPU_PRESERVE drops the x87 to 24-bit precision; the game relies on it (exact float compares).
@@ -68,12 +69,17 @@ class Jit {
     return v;
   }
   bool check_mode = false;       // GTA_JIT_CHECK: verify every block against Unicorn
+  void install_fast_thunk(uint32_t addr, const FastThunk& ft);
+  void reinstall_fast_thunks();
 
  private:
   friend struct Tr;
   Runtime& rt_;
   uint8_t* cache_ = nullptr;
   size_t cache_size_ = 0, cache_used_ = 0;
+  uint8_t* fast_cache_ = nullptr;
+  size_t fast_size_ = 0, fast_used_ = 0;
+  std::unordered_map<uint32_t, uint64_t> fast_code_;
   void (*enter_)(Ctx*, void*) = nullptr;
   uint32_t* exit_stub_ = nullptr;
   struct TblEntry { uint32_t eip; uint32_t pad; uint64_t code; };

@@ -327,6 +327,65 @@ static uint32_t make_surface(Runtime& rt, uint32_t w, uint32_t h, uint32_t fmt, 
   o.lv[0].w = w; o.lv[0].h = h; o.lv[0].pitch = level_pitch(fmt, w); o.lv[0].size = level_size(fmt, w, h);
   return id;
 }
+// ---- Pure-leaf D3D9 COM fast thunks (dispatched directly from Jit::tbl_, bypassing Jit::run/on_thunk) ----
+static inline uint32_t d3d_ft_arg(const Ctx* c, const uint8_t* base, int n) {
+  uint32_t v; memcpy(&v, base + uint32_t(c->r[4] + 4 + 4 * n), 4); return v;
+}
+static inline uint32_t d3d_ft_obj(const uint8_t* base, uint32_t com) {
+  if (!com) return 0;
+  uint32_t id; memcpy(&id, base + com + 8, 4); return id;
+}
+static uint32_t ft_SetTexture(Ctx* c, uint8_t* base) {
+  uint32_t stg = d3d_ft_arg(c, base, 1);
+  if (stg < 16) d3d_state().textures[stg] = d3d_ft_obj(base, d3d_ft_arg(c, base, 2));
+  return 0;
+}
+static uint32_t ft_SetRenderState(Ctx* c, uint8_t* base) {
+  uint32_t k = d3d_ft_arg(c, base, 1), v = d3d_ft_arg(c, base, 2);
+  if (k < 256) {
+    D3DState& s = d3d_state();
+    if (s.rs[k] != v) {
+      s.rs[k] = v;
+      if (k == 28 || k == 29 || (k >= 35 && k <= 38) || k == 137 || (k >= 139 && k <= 142) || (k >= 145 && k <= 148)) s.vu_gen++;
+      if (k == 15 || k == 24 || k == 25 || k == 28 || k == 29 || k == 34 || k == 35 || k == 60 || k == 140) s.fu_gen++;
+      s.rs_gen++;
+    }
+  }
+  return 0;
+}
+static uint32_t ft_SetTextureStageState(Ctx* c, uint8_t* base) {
+  uint32_t stg = d3d_ft_arg(c, base, 1), k = d3d_ft_arg(c, base, 2), v = d3d_ft_arg(c, base, 3);
+  if (stg < 8 && k < 33) {
+    D3DState& s = d3d_state();
+    if (s.tss[stg][k] != v) {
+      s.tss[stg][k] = v;
+      if (stg < 4) {
+        if (k == 11 || k == 24) s.vu_gen++;
+        if ((k >= 1 && k <= 6) || (k >= 26 && k <= 28)) s.fu_gen++;
+      }
+    }
+  }
+  return 0;
+}
+static uint32_t ft_SetSamplerState(Ctx* c, uint8_t* base) {
+  uint32_t s = d3d_ft_arg(c, base, 1), k = d3d_ft_arg(c, base, 2), v = d3d_ft_arg(c, base, 3);
+  if (s < 16 && k < 14) {
+    D3DState& st = d3d_state();
+    if (st.ss[s][k] != v) { st.ss[s][k] = v; st.ss_gen++; }
+  }
+  return 0;
+}
+static uint32_t ft_SetIndices(Ctx* c, uint8_t* base) {
+  d3d_state().index_buffer = d3d_ft_obj(base, d3d_ft_arg(c, base, 1));
+  return 0;
+}
+static uint32_t ft_SetStreamSource(Ctx* c, uint8_t* base) {
+  uint32_t idx = d3d_ft_arg(c, base, 1);
+  if (idx >= 16) return D3DERR_INVALIDCALL;
+  d3d_state().streams[idx] = {d3d_ft_obj(base, d3d_ft_arg(c, base, 2)), d3d_ft_arg(c, base, 3), d3d_ft_arg(c, base, 4)};
+  return 0;
+}
+
 D3D(CreateDevice, 6) {
   uint32_t pp = rt.arg(5);
   if (!(rt.arg(4) & 2)) g_x87_single = true;   // no D3DCREATE_FPU_PRESERVE
@@ -349,6 +408,12 @@ D3D(CreateDevice, 6) {
   gfx()->create_device(rt, w, h, windowed, ms, interval != 0x80000000u);
   splash_show();
   g_device = com_new(rt, "IDirect3DDevice9");
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetTexture",           ft_SetTexture,           12);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetRenderState",       ft_SetRenderState,       12);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetTextureStageState", ft_SetTextureStageState, 16);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetSamplerState",      ft_SetSamplerState,      16);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetIndices",           ft_SetIndices,            8);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::SetStreamSource",      ft_SetStreamSource,      20);
   rt.g.at<uint32_t>(rt.arg(6)) = g_device;
   return 0;
 });

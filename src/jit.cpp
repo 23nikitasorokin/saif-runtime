@@ -1706,6 +1706,10 @@ Jit::Jit(Runtime& rt) : rt_(rt) {
   void* p = mmap(nullptr, cache_size_, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
   if (p == MAP_FAILED) { perror("mmap jit"); exit(1); }
   cache_ = static_cast<uint8_t*>(p);
+  fast_size_ = 64u << 10;
+  void* fp = mmap(nullptr, fast_size_, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  if (fp == MAP_FAILED) { perror("mmap jit fast"); exit(1); }
+  fast_cache_ = static_cast<uint8_t*>(fp);
   tbl_ = static_cast<TblEntry*>(calloc(size_t(1) << kTblBits, sizeof(TblEntry)));
   verbose_stats_ = getenv("GTA_JIT_STATS") != nullptr;
   check_mode = getenv("GTA_JIT_CHECK") != nullptr;
@@ -1980,10 +1984,69 @@ void Jit::fallback_step(Thread& t) {
   uc_reg_read(c.uc, UC_X86_REG_EIP, &x.eip);
 }
 
+void Jit::install_fast_thunk(uint32_t addr, const FastThunk& ft) {
+  static const bool no_fast = getenv("GTA_PROF") != nullptr || getenv("GTA_NO_FAST_THUNK") != nullptr;
+  if (no_fast || !ft.fn || !fast_cache_ || fast_used_ + 256 > fast_size_) return;
+  auto it = fast_code_.find(addr);
+  if (it != fast_code_.end()) {
+    TblEntry& te = tbl_[addr & ((1u << kTblBits) - 1)];
+    te.eip = addr; te.code = it->second;
+    return;
+  }
+  uint8_t* code = fast_cache_ + fast_used_;
+  write_begin();
+  A64 a; a.reset(code, 256);
+  a.stp_w(19, 20, XCTX, 0); a.stp_w(21, 22, XCTX, 8); a.stp_w(23, 24, XCTX, 16); a.stp_w(25, 26, XCTX, 24);
+  a.mrs_nzcv(16); a.str_w_i(16, XCTX, O_NZCV);
+  a.mov_r(0, XCTX, true);
+  a.mov_r(1, XB, true);
+  a.mov_imm64(16, uint64_t(uintptr_t(ft.fn)));
+  a.blr(16);
+  a.ldp_w(19, 20, XCTX, 0); a.ldp_w(21, 22, XCTX, 8); a.ldp_w(23, 24, XCTX, 16); a.ldp_w(25, 26, XCTX, 24);
+  a.mov_r(19, 0);
+  a.add_r(16, XB, 23, false, 0, 0, true);
+  a.ldr_w_i(9, 16, 0);
+  a.add_imm(23, 23, 4u + ft.pop);
+  // Direct-mapped dispatch on return EIP in w9 (falls back to exit_stub_ on miss or expired slice budget).
+  Label miss;
+  a.ldr_w_i(16, XCTX, O_BUDGET); a.sub_imm(16, 16, 1); a.str_w_i(16, XCTX, O_BUDGET);
+  size_t tb = a.p - a.start; a.emit(0x37000000 | (31 << 19) | 16);
+  a.logic_imm(0, 10, 9, (1u << kTblBits) - 1);
+  a.lsl_i(10, 10, 4);
+  a.ldr_x_i(11, XCTX, O_TBL);
+  a.add_r(10, 10, 11, false, 0, 0, true);
+  a.ldr_w_i(11, 10, 0);
+  a.eor_r(11, 11, 9);
+  a.cbz_label(11, miss, true);
+  a.ldr_x_i(11, 10, 8);
+  a.br(11);
+  a.bind(miss);
+  size_t mp = a.p - a.start;
+  a.str_w_i(9, XCTX, O_EIP);
+  a.mov_imm64(16, uint64_t(uintptr_t(exit_stub_)));
+  a.br(16);
+  a.start[tb] = 0x37000000 | (31 << 19) | ((uint32_t(int(mp) - int(tb)) & 0x3fff) << 5) | 16;
+  size_t bytes = (a.size_bytes() + 15) & ~size_t(15);
+  fast_used_ += bytes;
+  write_end(code, bytes);
+  uint64_t pc = uint64_t(uintptr_t(code));
+  fast_code_[addr] = pc;
+  TblEntry& te = tbl_[addr & ((1u << kTblBits) - 1)];
+  te.eip = addr; te.code = pc;
+}
+
+void Jit::reinstall_fast_thunks() {
+  for (auto& [addr, pc] : fast_code_) {
+    TblEntry& te = tbl_[addr & ((1u << kTblBits) - 1)];
+    te.eip = addr; te.code = pc;
+  }
+}
+
 void Jit::flush() {
   for (Block* b : all_blocks_) delete b;
   all_blocks_.clear(); blocks_.clear(); pending_.clear(); variants_.clear(); buckets_.clear();
   memset(tbl_, 0, (size_t(1) << kTblBits) * sizeof(TblEntry));
+  reinstall_fast_thunks();
   succ_cache().clear();
   cache_used_ = stubs_end_;
   flush_pending_ = false;

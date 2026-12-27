@@ -191,6 +191,7 @@ static void fps_ui_create() {
   g_fps_label.layer.borderWidth = 0.75;
   g_fps_label.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor;
   g_fps_label.stringValue = [NSString stringWithFormat:@"%@  ·  Saif %s (%s)", current_input_layout_short(), SAIF_VERSION, SAIF_GIT_HASH];
+  g_fps_label.hidden = YES;   // stay hidden during splash screen; revealed on first live FPS update
   g_fps_label.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
   [cv addSubview:g_fps_label positioned:NSWindowAbove relativeTo:nil];
 }
@@ -254,6 +255,7 @@ void platform_set_fps_hud(float fps, float frame_ms, float gpu_ms) {
 
   dispatch_async(dispatch_get_main_queue(), ^{
     if (!g_fps_label || !g_fps_label.superview) return;
+    g_fps_label.hidden = !g_fps_visible;
     g_fps_label.attributedStringValue = attr;
     CGFloat fitW = ceil([attr size].width) + 22.0;
     if (fitW < 140.0) fitW = 140.0;

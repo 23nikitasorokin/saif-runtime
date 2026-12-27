@@ -17,8 +17,11 @@ extern "C" void objc_autoreleasePoolPop(void*);
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <ctime>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #include "d3d9.h"
@@ -650,6 +653,172 @@ struct MetalGfx : Gfx {
     }
   } eimp;
 
+  // ---- Multithreaded Metal command encoder (SPSC ring; disable with GTA_NO_MT_ENC=1 for A/B) ----
+  static constexpr uint32_t kEncCap = 16384;            // power of 2
+  static constexpr uint32_t kEncBlobCap = 2u << 20;     // 2 MB scratch for HVU/HFU/EncMisc blobs
+  struct EncMisc {
+    void* dss;
+    uint32_t stencil_ref, cull, fill, flags;
+    float bias, slope;
+    MTLViewport vp;
+    MTLScissorRect sc;
+  };
+  enum EncKind : uint8_t {
+    EK_FrontCW = 1, EK_Misc, EK_PSO, EK_VBytes, EK_VBuf, EK_VBufOff,
+    EK_FBytes, EK_FTex, EK_FSmp, EK_DrawIdx, EK_DrawPrim
+  };
+  struct EncCmd {
+    void* ptr;           // borrowed id<MTL*> or blob offset (casted to uintptr_t)
+    size_t off;          // buffer offset OR blob byte length
+    int32_t base_vtx;
+    uint32_t count;      // index/vertex count
+    uint8_t kind, slot, idx32, prim;
+  };
+  bool mt_enc_enabled_ = (getenv("GTA_NO_MT_ENC") == nullptr);
+  EncCmd enc_ring_[kEncCap];
+  uint8_t enc_blob_[kEncBlobCap];
+  uint32_t enc_blob_w_ = 0;
+  uint64_t enc_local_w_ = 0;
+  std::atomic<uint64_t> enc_head_{0};
+  std::atomic<uint64_t> enc_tail_{0};
+  std::atomic<bool> enc_stop_{false};
+  std::atomic<bool> enc_waiting_{false};
+  std::mutex enc_mu_;
+  std::condition_variable enc_cv_;
+  std::condition_variable enc_done_cv_;
+  std::thread enc_thr_;
+  bool enc_thr_started_ = false;
+  __unsafe_unretained id<MTLRenderCommandEncoder> enc_cur_ = nil;
+  uint32_t enc_batch_cnt_ = 0;
+
+  void enc_start_thread() {
+    if (!mt_enc_enabled_ || enc_thr_started_) return;
+    enc_thr_started_ = true;
+    enc_thr_ = std::thread([this] {
+      pthread_setname_np("saif-metal-enc");
+      uint64_t r = 0;
+      for (;;) {
+        uint64_t h = enc_head_.load(std::memory_order_acquire);
+        if (r == h) {
+          // Brief spin before parking so active frames never pay CV wakeup latency.
+          bool got = false;
+          for (int s = 0; s < 512; s++) {
+            asm volatile("yield");
+            h = enc_head_.load(std::memory_order_acquire);
+            if (r != h) { got = true; break; }
+          }
+          if (!got) {
+            std::unique_lock<std::mutex> lk(enc_mu_);
+            enc_waiting_.store(true, std::memory_order_release);
+            enc_cv_.wait(lk, [&] {
+              return enc_stop_.load(std::memory_order_acquire) ||
+                     enc_head_.load(std::memory_order_acquire) != r;
+            });
+            enc_waiting_.store(false, std::memory_order_relaxed);
+            h = enc_head_.load(std::memory_order_acquire);
+            if (r == h && enc_stop_.load(std::memory_order_acquire)) break;
+          }
+        }
+        __unsafe_unretained id<MTLRenderCommandEncoder> e = enc_cur_;
+        if (e) eimp.ensure(e);
+        while (r != h) {
+          const EncCmd& c = enc_ring_[r & (kEncCap - 1)];
+          switch (c.kind) {
+            case EK_FrontCW: [e setFrontFacingWinding:MTLWindingClockwise]; break;
+            case EK_Misc: {
+              const EncMisc* m = reinterpret_cast<const EncMisc*>(enc_blob_ + uintptr_t(c.ptr));
+              if (m->flags & 1)  [e setDepthStencilState:(__bridge id<MTLDepthStencilState>)m->dss];
+              if (m->flags & 2)  [e setStencilReferenceValue:m->stencil_ref];
+              if (m->flags & 4)  [e setViewport:m->vp];
+              if (m->flags & 8)  [e setScissorRect:m->sc];
+              if (m->flags & 16) [e setCullMode:m->cull == 1 ? MTLCullModeFront : m->cull == 2 ? MTLCullModeBack : MTLCullModeNone];
+              if (m->flags & 32) [e setTriangleFillMode:m->fill ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+              if (m->flags & 64) [e setDepthBias:m->bias slopeScale:m->slope clamp:0];
+              break;
+            }
+            case EK_PSO:     eimp.setPSO(e, @selector(setRenderPipelineState:), (__bridge id<MTLRenderPipelineState>)c.ptr); break;
+            case EK_VBytes:  eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), enc_blob_ + uintptr_t(c.ptr), c.off, 1); break;
+            case EK_VBuf:    eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), (__bridge id<MTLBuffer>)c.ptr, c.off, 0); break;
+            case EK_VBufOff: eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), c.off, 0); break;
+            case EK_FBytes:  eimp.setFBytes(e, @selector(setFragmentBytes:length:atIndex:), enc_blob_ + uintptr_t(c.ptr), c.off, 1); break;
+            case EK_FTex:    eimp.setFTex(e, @selector(setFragmentTexture:atIndex:), (__bridge id<MTLTexture>)c.ptr, c.slot); break;
+            case EK_FSmp:    eimp.setFSmp(e, @selector(setFragmentSamplerState:atIndex:), (__bridge id<MTLSamplerState>)c.ptr, c.slot); break;
+            case EK_DrawIdx: eimp.drawIdx(e, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:),
+                                          MTLPrimitiveType(c.prim), c.count, c.idx32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16,
+                                          (__bridge id<MTLBuffer>)c.ptr, c.off, 1, c.base_vtx, 0); break;
+            case EK_DrawPrim: eimp.drawPrim(e, @selector(drawPrimitives:vertexStart:vertexCount:),
+                                           MTLPrimitiveType(c.prim), c.off, c.count); break;
+          }
+          r++;
+        }
+        enc_tail_.store(r, std::memory_order_release);
+        if (enc_waiting_.load(std::memory_order_relaxed) == false) {
+          enc_done_cv_.notify_all();
+        }
+      }
+    });
+  }
+
+  void enc_flush() {
+    if (!mt_enc_enabled_) return;
+    if (enc_head_.load(std::memory_order_relaxed) == enc_local_w_) return;
+    enc_head_.store(enc_local_w_, std::memory_order_release);
+    if (enc_waiting_.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lk(enc_mu_);
+      enc_cv_.notify_one();
+    }
+    enc_batch_cnt_ = 0;
+  }
+
+  void enc_drain() {
+    if (!enc_thr_started_) return;
+    enc_flush();
+    uint64_t target = enc_local_w_;
+    while (enc_tail_.load(std::memory_order_acquire) != target) {
+      asm volatile("yield");
+    }
+    enc_blob_w_ = 0;
+    enc_cur_ = nil;
+    enc_batch_cnt_ = 0;
+  }
+
+  inline void enc_push(__unsafe_unretained id<MTLRenderCommandEncoder> e, const EncCmd& cmd) {
+    enc_start_thread();
+    if (enc_cur_ != e) { enc_drain(); enc_cur_ = e; }
+    if (enc_local_w_ - enc_tail_.load(std::memory_order_acquire) >= kEncCap - 4) {
+      enc_drain();
+      enc_cur_ = e;
+    }
+    enc_ring_[enc_local_w_ & (kEncCap - 1)] = cmd;
+    enc_local_w_++;
+    if (++enc_batch_cnt_ >= 32) enc_flush();
+  }
+
+  inline void* enc_blob_put(const void* data, size_t bytes) {
+    size_t aligned = (bytes + 15) & ~size_t(15);
+    if (enc_blob_w_ + aligned > kEncBlobCap) {
+      __unsafe_unretained id<MTLRenderCommandEncoder> saved = enc_cur_;
+      enc_drain();
+      enc_cur_ = saved;
+    }
+    uint32_t off = enc_blob_w_;
+    memcpy(enc_blob_ + off, data, bytes);
+    enc_blob_w_ += uint32_t(aligned);
+    return reinterpret_cast<void*>(uintptr_t(off));
+  }
+
+  ~MetalGfx() override {
+    if (enc_thr_started_) {
+      enc_drain();
+      {
+        std::lock_guard<std::mutex> lk(enc_mu_);
+        enc_stop_.store(true, std::memory_order_release);
+      }
+      enc_cv_.notify_one();
+      if (enc_thr_.joinable()) enc_thr_.join();
+    }
+  }
+
   // per-frame vertex/uniform ring (triple buffered)
   static constexpr size_t kPool = 32u << 20;
   id<MTLBuffer> pool[3] = {nil, nil, nil};
@@ -880,7 +1049,10 @@ struct MetalGfx : Gfx {
     cur_tgt = 0;
   }
 
-  void end_pass() { if (enc) { [enc endEncoding]; enc = nil; } }
+  void end_pass() {
+    enc_drain();
+    if (enc) { [enc endEncoding]; enc = nil; }
+  }
 
   void ensure_cb() {
     if (cb) return;
@@ -1560,27 +1732,42 @@ struct MetalGfx : Gfx {
 
   void apply_state(__unsafe_unretained id<MTLRenderCommandEncoder> e, const D3DState& st, bool transformed) {
     EncCache& C = ec;
-    if (!C.valid) { C = EncCache(); C.valid = true; [e setFrontFacingWinding:MTLWindingClockwise]; }
+    bool first_cw = false;
+    if (!C.valid) { C = EncCache(); C.valid = true; first_cw = true; }
     else if (C.have_misc && C.rs_gen == st.rs_gen && C.rs_xform == transformed) return;
+    EncMisc m{};
     std::array<uint32_t, 16> dkey = dsskey(st);
-    if (dkey != C.dss_key || !C.dss) { C.dss = get_dss(st); C.dss_key = dkey; [e setDepthStencilState:C.dss]; }
-    if (st.rs[57] != C.stencil_ref || !C.have_misc) { C.stencil_ref = st.rs[57]; [e setStencilReferenceValue:C.stencil_ref]; }
+    if (dkey != C.dss_key || !C.dss) { C.dss = get_dss(st); C.dss_key = dkey; m.dss = (__bridge void*)C.dss; m.flags |= 1; }
+    if (st.rs[57] != C.stencil_ref || !C.have_misc) { C.stencil_ref = st.rs[57]; m.stencil_ref = C.stencil_ref; m.flags |= 2; }
     // XYZRHW coordinates are absolute in the render target: map them with the full viewport and clip with a scissor.
     MTLViewport vp = transformed ? MTLViewport{0, 0, double(w), double(h), 0, 1}
                                    : MTLViewport{st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3], st.viewport[4], st.viewport[5]};
-    if (!C.have_misc || memcmp(&vp, &C.vp, sizeof vp)) { C.vp = vp; [e setViewport:vp]; }
+    if (!C.have_misc || memcmp(&vp, &C.vp, sizeof vp)) { C.vp = vp; m.vp = vp; m.flags |= 4; }
     int32_t sx = 0, sy = 0, sw = w, sh = h;
     auto clampi = [](int32_t v, int32_t lo, int32_t hi) { return std::min(std::max(v, lo), hi); };
     if (st.rs[174]) { sx = clampi(st.scissor[0], 0, w); sy = clampi(st.scissor[1], 0, h); sw = clampi(st.scissor[2], sx, w) - sx; sh = clampi(st.scissor[3], sy, h) - sy; }
     else if (transformed) { sx = clampi(int32_t(st.viewport[0]), 0, w); sy = clampi(int32_t(st.viewport[1]), 0, h); sw = clampi(int32_t(st.viewport[0] + st.viewport[2]), sx, w) - sx; sh = clampi(int32_t(st.viewport[1] + st.viewport[3]), sy, h) - sy; }
     MTLScissorRect sc{NSUInteger(sx), NSUInteger(sy), NSUInteger(sw), NSUInteger(sh)};
-    if (!C.have_misc || memcmp(&sc, &C.sc, sizeof sc)) { C.sc = sc; [e setScissorRect:sc]; }
+    if (!C.have_misc || memcmp(&sc, &C.sc, sizeof sc)) { C.sc = sc; m.sc = sc; m.flags |= 8; }
     uint32_t cull = st.rs[22] == 2 ? 1 : st.rs[22] == 3 ? 2 : 0;
-    if (!C.have_misc || cull != C.cull) { C.cull = cull; [e setCullMode:cull == 1 ? MTLCullModeFront : cull == 2 ? MTLCullModeBack : MTLCullModeNone]; }
+    if (!C.have_misc || cull != C.cull) { C.cull = cull; m.cull = cull; m.flags |= 16; }
     uint32_t fill = st.rs[8] == 2;
-    if (!C.have_misc || fill != C.fill) { C.fill = fill; [e setTriangleFillMode:fill ? MTLTriangleFillModeLines : MTLTriangleFillModeFill]; }
+    if (!C.have_misc || fill != C.fill) { C.fill = fill; m.fill = fill; m.flags |= 32; }
     uint32_t bias_bits[2] = {st.rs[195], st.rs[175]};
-    if (!C.have_misc || memcmp(bias_bits, C.bias, 8)) { memcpy(C.bias, bias_bits, 8); [e setDepthBias:bits_f(st.rs[195]) * 8388608.f slopeScale:bits_f(st.rs[175]) clamp:0]; }
+    if (!C.have_misc || memcmp(bias_bits, C.bias, 8)) { memcpy(C.bias, bias_bits, 8); m.bias = bits_f(st.rs[195]) * 8388608.f; m.slope = bits_f(st.rs[175]); m.flags |= 64; }
+    if (mt_enc_enabled_) {
+      if (first_cw) { EncCmd cw{}; cw.kind = EK_FrontCW; enc_push(e, cw); }
+      if (m.flags) { EncCmd mc{}; mc.kind = EK_Misc; mc.ptr = enc_blob_put(&m, sizeof m); mc.off = sizeof m; enc_push(e, mc); }
+    } else {
+      if (first_cw) [e setFrontFacingWinding:MTLWindingClockwise];
+      if (m.flags & 1)  [e setDepthStencilState:C.dss];
+      if (m.flags & 2)  [e setStencilReferenceValue:C.stencil_ref];
+      if (m.flags & 4)  [e setViewport:C.vp];
+      if (m.flags & 8)  [e setScissorRect:C.sc];
+      if (m.flags & 16) [e setCullMode:C.cull == 1 ? MTLCullModeFront : C.cull == 2 ? MTLCullModeBack : MTLCullModeNone];
+      if (m.flags & 32) [e setTriangleFillMode:C.fill ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+      if (m.flags & 64) [e setDepthBias:m.bias slopeScale:m.slope clamp:0];
+    }
     C.have_misc = true;
     C.rs_gen = st.rs_gen;
     C.rs_xform = transformed;
@@ -1867,6 +2054,7 @@ struct MetalGfx : Gfx {
       __unsafe_unretained id<MTLRenderCommandEncoder> e = (__bridge id<MTLRenderCommandEncoder>)pass_raw();
       eimp.ensure(e);
       EncCache& C = ec;
+      if (st.ps) enc_drain();
       apply_state(e, st, l.transformed);
       if (st.ps) {
         SProg* pp = get_prog(st.ps); if (!pp) { skipped_shader++; return; }
@@ -1879,7 +2067,11 @@ struct MetalGfx : Gfx {
         if (!C.pso || C.pso_fu_gen != st.fu_gen || C.pso_rs_gen != st.rs_gen || C.pso_has_mask != has_mask || (C.pso_key >> 63)) {
           uint64_t pkey = fixed_function_psokey(st, has);
           C.pso_fu_gen = st.fu_gen; C.pso_rs_gen = st.rs_gen; C.pso_has_mask = has_mask;
-          if (pkey != C.pso_key || !C.pso) { C.pso = get_pso(st, has); C.pso_key = pkey; eimp.setPSO(e, @selector(setRenderPipelineState:), C.pso); }
+          if (pkey != C.pso_key || !C.pso) {
+            C.pso = get_pso(st, has); C.pso_key = pkey;
+            if (mt_enc_enabled_) { EncCmd cmd{}; cmd.kind = EK_PSO; cmd.ptr = (__bridge void*)C.pso; enc_push(e, cmd); }
+            else eimp.setPSO(e, @selector(setRenderPipelineState:), C.pso);
+          }
         }
         g_ffs_cnt[(C.pso_key >> 59) & 7]++;
         if (st.rs[27]) g_blend_cnt++;
@@ -1888,33 +2080,67 @@ struct MetalGfx : Gfx {
         if (!C.have_vu || !l.transformed || !C.vu_xform || C.vu.vp[0] != w || C.vu.vp[1] != h) {
           fill_vu(st, l, C.vu);
           C.have_vu = true;
-          eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.vu, sizeof C.vu, 1);
+          if (mt_enc_enabled_ && !st.ps) { EncCmd cmd{}; cmd.kind = EK_VBytes; cmd.ptr = enc_blob_put(&C.vu, sizeof C.vu); cmd.off = sizeof C.vu; enc_push(e, cmd); }
+          else eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.vu, sizeof C.vu, 1);
         }
         C.vu_gen = st.vu_gen; C.vu_xform = l.transformed;
       }
-      if (vbuf == C.vbuf) { if (voff != C.voff) { C.voff = voff; eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), voff, 0); } }
-      else { C.vbuf = vbuf; C.voff = voff; eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), vbuf, voff, 0); }
+      if (vbuf == C.vbuf) {
+        if (voff != C.voff) {
+          C.voff = voff;
+          if (mt_enc_enabled_ && !st.ps) { EncCmd cmd{}; cmd.kind = EK_VBufOff; cmd.off = voff; enc_push(e, cmd); }
+          else eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), voff, 0);
+        }
+      } else {
+        C.vbuf = vbuf; C.voff = voff;
+        if (mt_enc_enabled_ && !st.ps) { EncCmd cmd{}; cmd.kind = EK_VBuf; cmd.ptr = (__bridge void*)vbuf; cmd.off = voff; enc_push(e, cmd); }
+        else eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), vbuf, voff, 0);
+      }
       if (st.ps) { bind_ps(rt, e, st, get_prog(st.ps), false); C.have_fu = false; }
       else {
         if (!C.have_fu || C.fu_gen != st.fu_gen || C.fu_has_mask != has_mask) {
           HFU fu; fill_fu(st, has, fu);
           C.fu_gen = st.fu_gen; C.fu_has_mask = has_mask;
-          if (!C.have_fu || memcmp(&fu, &C.fu, sizeof fu)) { C.fu = fu; C.have_fu = true; eimp.setFBytes(e, @selector(setFragmentBytes:length:atIndex:), &fu, sizeof fu, 1); }
+          if (!C.have_fu || memcmp(&fu, &C.fu, sizeof fu)) {
+            C.fu = fu; C.have_fu = true;
+            if (mt_enc_enabled_) { EncCmd cmd{}; cmd.kind = EK_FBytes; cmd.ptr = enc_blob_put(&fu, sizeof fu); cmd.off = sizeof fu; enc_push(e, cmd); }
+            else eimp.setFBytes(e, @selector(setFragmentBytes:length:atIndex:), &fu, sizeof fu, 1);
+          }
         }
         bool check_smp = (C.smp_ss_gen != st.ss_gen) || !C.smp[0];
         int lim = check_smp ? 4 : nstages;
         for (int s = 0; s < lim; s++) {
           __unsafe_unretained id<MTLTexture> t = tex[s] ? tex[s] : white;
-          if (t != C.tex[s]) { C.tex[s] = t; eimp.setFTex(e, @selector(setFragmentTexture:atIndex:), t, s); }
+          if (t != C.tex[s]) {
+            C.tex[s] = t;
+            if (mt_enc_enabled_) { EncCmd cmd{}; cmd.kind = EK_FTex; cmd.ptr = (__bridge void*)t; cmd.slot = uint8_t(s); enc_push(e, cmd); }
+            else eimp.setFTex(e, @selector(setFragmentTexture:atIndex:), t, s);
+          }
           if (check_smp) {
             uint32_t skey = samplerkey(st, s);
-            if (skey != C.smp_key[s] || !C.smp[s]) { C.smp[s] = get_sampler(st, s); C.smp_key[s] = skey; eimp.setFSmp(e, @selector(setFragmentSamplerState:atIndex:), C.smp[s], s); }
+            if (skey != C.smp_key[s] || !C.smp[s]) {
+              C.smp[s] = get_sampler(st, s); C.smp_key[s] = skey;
+              if (mt_enc_enabled_) { EncCmd cmd{}; cmd.kind = EK_FSmp; cmd.ptr = (__bridge void*)C.smp[s]; cmd.slot = uint8_t(s); enc_push(e, cmd); }
+              else eimp.setFSmp(e, @selector(setFragmentSamplerState:atIndex:), C.smp[s], s);
+            }
           }
         }
         if (check_smp) C.smp_ss_gen = st.ss_gen;
       }
-      if (indexed_draw) eimp.drawIdx(e, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:), mp, draw_count, idx32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, ibuf, ioff, 1, base_vtx, 0);
-      else eimp.drawPrim(e, @selector(drawPrimitives:vertexStart:vertexCount:), mp, dc.indexed ? 0 : (stat ? dc.base_vertex : 0), draw_count);
+      if (mt_enc_enabled_ && !st.ps) {
+        EncCmd cmd{};
+        if (indexed_draw) {
+          cmd.kind = EK_DrawIdx; cmd.ptr = (__bridge void*)ibuf; cmd.off = ioff;
+          cmd.prim = uint8_t(mp); cmd.count = draw_count; cmd.idx32 = uint8_t(idx32); cmd.base_vtx = base_vtx;
+        } else {
+          cmd.kind = EK_DrawPrim; cmd.off = dc.indexed ? 0 : (stat ? dc.base_vertex : 0);
+          cmd.prim = uint8_t(mp); cmd.count = draw_count;
+        }
+        enc_push(e, cmd);
+      } else {
+        if (indexed_draw) eimp.drawIdx(e, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:), mp, draw_count, idx32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, ibuf, ioff, 1, base_vtx, 0);
+        else eimp.drawPrim(e, @selector(drawPrimitives:vertexStart:vertexCount:), mp, dc.indexed ? 0 : (stat ? dc.base_vertex : 0), draw_count);
+      }
       drawn++;
     }
   }
@@ -2136,7 +2362,7 @@ struct MetalGfx : Gfx {
     }
   }
 
-  void release_object(uint32_t id) override { if (id < textures.size()) textures[id] = Tex(); if (id < vcache.size()) vcache[id].clear(); if (id < icache.size()) icache[id] = IEntry(); rawvb.erase(id); rawib.erase(id); sprogs.erase(id); }
+  void release_object(uint32_t id) override { enc_drain(); if (id < textures.size()) textures[id] = Tex(); if (id < vcache.size()) vcache[id].clear(); if (id < icache.size()) icache[id] = IEntry(); rawvb.erase(id); rawib.erase(id); sprogs.erase(id); }
 };
 
 void gfx_metal_install() { set_gfx(std::unique_ptr<Gfx>(new MetalGfx())); }

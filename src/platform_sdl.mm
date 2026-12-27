@@ -47,6 +47,7 @@ static void ensure_sdl() {
   if (inited) return;
   inited = true;
   SDL_SetHint(SDL_HINT_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK, "0");
+  SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0");   // 1:1 raw relative mouse deltas (disable macOS pointer acceleration curve)
   SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "0");   // the GameController framework claims generic HID gamepads (RC transmitters in USB joystick mode) and then hides them from SDL; IOKit/HIDAPI see them
   [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"ApplePressAndHoldEnabled"];  // holding a key must auto-repeat, not open the accent picker
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {

@@ -13,10 +13,12 @@ void input_set_ready() { g_ready = true; }
 bool input_is_ready() { return g_ready; }
 
 static uint8_t g_dik[256];
+static uint8_t g_dik_latch[256];
 static uint8_t g_vk[256];
 static uint8_t g_vk_pressed[256];
 static float g_dx, g_dy, g_dz;
 static uint8_t g_buttons[8];
+static uint8_t g_btn_latch[8];
 
 int input_sdl_to_dik(int sc) {
   static const struct { int sdl, dik; } t[] = {
@@ -85,7 +87,10 @@ void input_key(int sc, bool down) {
   int d = input_sdl_to_dik(sc), v = input_sdl_to_vk(sc);
   static const bool log = getenv("GTA_INPUT_LOG") != nullptr;
   if (log) fprintf(stderr, "[input] key sdl=%d %s -> dik=%d vk=0x%x\n", sc, down ? "down" : "up", d, v);
-  if (d) g_dik[d] = down ? 0x80 : 0;
+  if (d) {
+    if (down && !g_dik[d]) g_dik_latch[d] = 0x80;
+    g_dik[d] = down ? 0x80 : 0;
+  }
   {   // left/right-specific VKs (VK_LSHIFT..VK_RMENU) for GetKeyState/GetAsyncKeyState(VK_LSHIFT) etc.
     int lr = sc == SDL_SCANCODE_LSHIFT ? 0xa0 : sc == SDL_SCANCODE_RSHIFT ? 0xa1 : sc == SDL_SCANCODE_LCTRL ? 0xa2 : sc == SDL_SCANCODE_RCTRL ? 0xa3 : sc == SDL_SCANCODE_LALT ? 0xa4 : sc == SDL_SCANCODE_RALT ? 0xa5 : 0;
     if (lr) g_vk[lr] = down ? 1 : 0;
@@ -106,7 +111,10 @@ void input_mouse_button(int b, bool down) {
   static const bool log = getenv("GTA_INPUT_LOG") != nullptr;
   if (log) fprintf(stderr, "[input] mouse button %d %s\n", b, down ? "down" : "up");
   int idx = b == 1 ? 0 : b == 3 ? 1 : b == 2 ? 2 : b - 1;  // SDL: 1 left, 2 middle, 3 right -> DI: 0 left, 1 right, 2 middle
-  if (idx >= 0 && idx < 8) g_buttons[idx] = down ? 0x80 : 0;
+  if (idx >= 0 && idx < 8) {
+    if (down && !g_buttons[idx]) g_btn_latch[idx] = 0x80;
+    g_buttons[idx] = down ? 0x80 : 0;
+  }
   int vk = idx == 0 ? 1 : idx == 1 ? 2 : idx == 2 ? 4 : 0;   // GetKeyState(VK_LBUTTON/RBUTTON/MBUTTON)
   if (vk) {
     if (down && !g_vk[vk]) g_vk_pressed[vk] = 1;
@@ -118,10 +126,14 @@ void input_mouse_wheel(float dy) {
   if (log) fprintf(stderr, "[input] wheel dy=%f\n", dy);
   g_dz = std::clamp(g_dz + dy * 120.0f, -360.0f, 360.0f);   // bounded so unpolled wheel input can't pile up
 }
-void input_focus_lost() { memset(g_dik, 0, sizeof g_dik); memset(g_vk, 0, sizeof g_vk); memset(g_vk_pressed, 0, sizeof g_vk_pressed); memset(g_buttons, 0, sizeof g_buttons); }
+void input_focus_lost() { memset(g_dik, 0, sizeof g_dik); memset(g_dik_latch, 0, sizeof g_dik_latch); memset(g_vk, 0, sizeof g_vk); memset(g_vk_pressed, 0, sizeof g_vk_pressed); memset(g_buttons, 0, sizeof g_buttons); memset(g_btn_latch, 0, sizeof g_btn_latch); }
 
 void input_fill_keyboard(uint8_t* buf, size_t n) {
-  memcpy(buf, g_dik, n < 256 ? n : 256);
+  size_t lim = n < 256 ? n : 256;
+  for (size_t i = 0; i < lim; i++) {
+    buf[i] = g_dik[i] | g_dik_latch[i];
+    g_dik_latch[i] = 0;
+  }
   static const bool log = getenv("GTA_INPUT_LOG") != nullptr;
   static uint64_t polls = 0;
   if (log) { polls++; bool any = false; for (int i = 0; i < 256; i++) any |= g_dik[i] != 0; if (any && polls % 20 == 0) fprintf(stderr, "[input] keyboard poll #%llu with keys down (n=%zu)\n", (unsigned long long)polls, n); }
@@ -131,7 +143,13 @@ void input_fill_mouse(uint8_t* buf, size_t n) {
   int32_t v[3] = {int32_t(g_dx), int32_t(g_dy), int32_t(g_dz)};
   g_dx -= v[0]; g_dy -= v[1]; g_dz -= v[2];
   memcpy(buf, v, 12);
-  if (n > 12) memcpy(buf + 12, g_buttons, n - 12 < 8 ? n - 12 : 8);
+  if (n > 12) {
+    size_t lim = n - 12 < 8 ? n - 12 : 8;
+    for (size_t i = 0; i < lim; i++) {
+      buf[12 + i] = g_buttons[i] | g_btn_latch[i];
+      g_btn_latch[i] = 0;
+    }
+  }
 }
 int16_t input_vk_state(int vk) { return (vk >= 0 && vk < 256 && g_vk[vk]) ? int16_t(0x8000) : 0; }
 int16_t input_vk_async_state(int vk) {

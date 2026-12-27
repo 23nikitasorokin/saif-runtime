@@ -100,7 +100,7 @@ static RI reginfo(unsigned r) {
 }
 static inline int G(int i) { return 19 + i; }   // guest register i -> host w(19+i)
 enum { ESP_G = 4 };
-static constexpr int XB = 28, XCTX = 27;
+static constexpr int XB = 28, XCTX = 27, XTBL = 29;
 
 // ---- Cpu register access (JIT mode) ------------------------------------------------------------------------
 static uint32_t make_eflags(const Ctx& x) {
@@ -393,6 +393,7 @@ struct Tr {
     a.mrs_nzcv(16); a.str_w_i(16, XCTX, O_NZCV);
     a.mov_imm64(16, reinterpret_cast<uint64_t>(fn)); a.blr(16);
     a.ldr_w_i(16, XCTX, O_NZCV); a.msr_nzcv(16);
+    fp_w7_live = false;
   }
 
   void goto_dispatch_eip_reg(int w, bool check_budget = true) {  // indirect jump to guest address in w (not w16/w17)
@@ -405,8 +406,7 @@ struct Tr {
     }
     a.logic_imm(0, 10, w, (1u << kTblBits) - 1);
     a.lsl_i(10, 10, 4);
-    a.ldr_x_i(11, XCTX, O_TBL);
-    a.add_r(10, 10, 11, false, 0, 0, true);
+    a.add_r(10, XTBL, 10, false, 0, 0, true);
     a.ldp_x(11, 12, 10, 0);               // single paired load: w11 = entry.eip, x12 = entry.code
     a.eor_r(11, 11, w);
     a.cbz_label(11, miss, true);          // entry eip != target -> miss
@@ -710,18 +710,65 @@ struct Tr {
     return false;
   }
 
-  // ---------- x87 (native, IEEE double: the game runs the FPU at 53-bit precision) ----------
-  bool fp_block = false;   // w7 holds TOP*8 for the whole block
+  // ---------- x87 (native, IEEE double: block-local register cache in callee-saved d8..d15 + lazy FTOP) ----------
+  bool fp_block = false;
+  int fp_vtop = 0, fp_mem_vtop = 0;
+  bool fp_w7_live = false;
+  bool fp_valid[8] = {}, fp_dirty[8] = {};
   enum : uint32_t { O_FTOP = 144, O_FCW = 148, O_FSW = 150 };
-  void fp_slot(int i) {    // x17 = ctx + physical slot of ST(i) (the +80 st[] displacement is applied by the load/store)
-    if (i == 0) a.add_uxtw(17, XCTX, 7);
-    else { a.add_imm(16, 7, 8 * i); a.logic_imm(0, 16, 16, 63); a.add_uxtw(17, XCTX, 16); }
+  void fp_ensure_top() {
+    if (!fp_w7_live) { a.ldr_w_i(7, XCTX, O_FTOP); fp_w7_live = true; }
   }
-  void fp_ld(int d, int i) { fp_slot(i); a.ldr_d_i(d, 17, 80); }
-  void fp_st(int d, int i) { fp_slot(i); a.str_d_i(d, 17, 80); }
-  void fp_push() { a.sub_imm(7, 7, 8); a.logic_imm(0, 7, 7, 63); a.str_w_i(7, XCTX, O_FTOP); }
-  void fp_pop() { a.add_imm(7, 7, 8); a.logic_imm(0, 7, 7, 63); a.str_w_i(7, XCTX, O_FTOP); }
-  void fp_reload_top() { a.ldr_w_i(7, XCTX, O_FTOP); }
+  void fp_sync_mem_top() {   // leaves w7 == current FTOP and updates O_FTOP; preserves NZCV
+    if (fp_vtop != fp_mem_vtop) {
+      fp_ensure_top();
+      int delta = (fp_vtop - fp_mem_vtop) & 7;
+      if (delta) { a.add_imm(7, 7, 8 * delta); a.logic_imm(0, 7, 7, 63); }
+      a.str_w_i(7, XCTX, O_FTOP);
+      fp_mem_vtop = fp_vtop;
+    } else {
+      fp_ensure_top();
+    }
+  }
+  void fp_slot_rel_entry(int r) {   // x17 = ctx + physical slot of (entry_top + r)&7; preserves NZCV
+    fp_ensure_top();
+    int diff = (r - fp_mem_vtop) & 7;
+    if (diff == 0) a.add_uxtw(17, XCTX, 7);
+    else { a.add_imm(16, 7, 8 * diff); a.logic_imm(0, 16, 16, 63); a.add_uxtw(17, XCTX, 16); }
+  }
+  void fp_ld(int d, int i) {
+    int r = (fp_vtop + i) & 7;
+    if (!fp_valid[r]) { fp_slot_rel_entry(r); a.ldr_d_i(8 + r, 17, 80); fp_valid[r] = true; }
+    if (d != 8 + r) a.fmov_dd(d, 8 + r);
+  }
+  void fp_st(int d, int i) {
+    int r = (fp_vtop + i) & 7;
+    if (d != 8 + r) a.fmov_dd(8 + r, d);
+    fp_valid[r] = true; fp_dirty[r] = true;
+  }
+  void fp_push() {
+    fp_vtop = (fp_vtop - 1) & 7;
+    if (fp_dirty[fp_vtop]) { fp_slot_rel_entry(fp_vtop); a.str_d_i(8 + fp_vtop, 17, 80); fp_dirty[fp_vtop] = false; }
+    fp_valid[fp_vtop] = false;
+  }
+  void fp_pop() {
+    int old = fp_vtop;
+    fp_vtop = (fp_vtop + 1) & 7;
+    if (!force_all_flags) { fp_valid[old] = false; fp_dirty[old] = false; }
+  }
+  void fp_flush(bool invalidate = false) {   // spill dirty d8..d15 & sync FTOP to O_FTOP; preserves NZCV
+    for (int r = 0; r < 8; r++) {
+      if (fp_dirty[r]) { fp_slot_rel_entry(r); a.str_d_i(8 + r, 17, 80); fp_dirty[r] = false; }
+      if (invalidate) fp_valid[r] = false;
+    }
+    if (fp_vtop != fp_mem_vtop) {
+      fp_ensure_top();
+      int delta = (fp_vtop - fp_mem_vtop) & 7;
+      if (delta) { a.add_imm(7, 7, 8 * delta); a.logic_imm(0, 7, 7, 63); }
+      a.str_w_i(7, XCTX, O_FTOP);
+      fp_mem_vtop = fp_vtop;
+    }
+  }
   // kind: 0 add, 1 mul, 4 a-b, 5 b-a, 6 a/b, 7 b/a
   void fp_arith(int kind, int d, int x, int y) {
     struct R { Tr& t; int d; ~R() { if (g_x87_single) { t.a.fcvt_sd(d, d); t.a.fcvt_ds(d, d); } } } round{*this, d};   // 24-bit precision control
@@ -821,17 +868,17 @@ struct Tr {
           case 0xed: fp_const(0, 0.69314718055994530942); fp_push(); fp_st(0, 0); return true;
           case 0xfa: fp_ld(0, 0); a.fsqrt_d(0, 0); if (g_x87_single) { a.fcvt_sd(0, 0); a.fcvt_ds(0, 0); } fp_st(0, 0); return true;
           case 0xfc: fp_ld(0, 0); a.frintx_d(0, 0); fp_st(0, 0); return true;
-          case 0xfe: fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_fsin)); fp_reload_top(); fp_st(0, 0); return true;
-          case 0xff: fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_fcos)); fp_reload_top(); fp_st(0, 0); return true;
-          case 0xf3: fp_ld(0, 1); fp_ld(1, 0); call_host(reinterpret_cast<const void*>(&jit_fatan2)); fp_reload_top(); fp_pop(); fp_st(0, 0); return true;
-          case 0xf1: if (no_trans('y')) return false; fp_ld(0, 1); fp_ld(1, 0); call_host(reinterpret_cast<const void*>(&jit_fyl2x)); fp_reload_top(); fp_pop(); fp_st(0, 0); return true;
-          case 0xf0: if (no_trans('x')) return false; fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_f2xm1)); fp_reload_top(); fp_st(0, 0); return true;
-          case 0xfd: if (no_trans('s')) return false; fp_ld(0, 0); fp_ld(1, 1); call_host(reinterpret_cast<const void*>(&jit_fscale)); fp_reload_top(); fp_st(0, 0); return true;
-          case 0xf2: if (no_trans('t')) return false; fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_ftan)); fp_reload_top(); fp_st(0, 0); fp_const(0, 1.0); fp_push(); fp_st(0, 0); return true;
-          case 0xfb: fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_fcos)); fp_reload_top(); fp_push(); fp_st(0, 0); fp_ld(0, 1); call_host(reinterpret_cast<const void*>(&jit_fsin)); fp_reload_top(); fp_st(0, 1); return true;   // fsincos: st0 = cos, st1 = sin
-          case 0xe5: a.mov_r(0, XCTX, true); call_host(reinterpret_cast<const void*>(&jit_fxam)); return true;
-          case 0xf5: case 0xf8: a.mov_r(0, XCTX, true); a.mov_imm(1, mr == 0xf5); call_host(reinterpret_cast<const void*>(&jit_fprem)); return true;
-          case 0xf6: a.sub_imm(7, 7, 8); a.logic_imm(0, 7, 7, 63); a.str_w_i(7, XCTX, O_FTOP); return true;
+          case 0xfe: fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_fsin)); fp_w7_live = false; fp_st(0, 0); return true;
+          case 0xff: fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_fcos)); fp_w7_live = false; fp_st(0, 0); return true;
+          case 0xf3: fp_ld(0, 1); fp_ld(1, 0); call_host(reinterpret_cast<const void*>(&jit_fatan2)); fp_w7_live = false; fp_pop(); fp_st(0, 0); return true;
+          case 0xf1: if (no_trans('y')) return false; fp_ld(0, 1); fp_ld(1, 0); call_host(reinterpret_cast<const void*>(&jit_fyl2x)); fp_w7_live = false; fp_pop(); fp_st(0, 0); return true;
+          case 0xf0: if (no_trans('x')) return false; fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_f2xm1)); fp_w7_live = false; fp_st(0, 0); return true;
+          case 0xfd: if (no_trans('s')) return false; fp_ld(0, 0); fp_ld(1, 1); call_host(reinterpret_cast<const void*>(&jit_fscale)); fp_w7_live = false; fp_st(0, 0); return true;
+          case 0xf2: if (no_trans('t')) return false; fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_ftan)); fp_w7_live = false; fp_st(0, 0); fp_const(0, 1.0); fp_push(); fp_st(0, 0); return true;
+          case 0xfb: fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_fcos)); fp_w7_live = false; fp_push(); fp_st(0, 0); fp_ld(0, 1); call_host(reinterpret_cast<const void*>(&jit_fsin)); fp_w7_live = false; fp_st(0, 1); return true;   // fsincos: st0 = cos, st1 = sin
+          case 0xe5: fp_flush(true); a.mov_r(0, XCTX, true); call_host(reinterpret_cast<const void*>(&jit_fxam)); fp_w7_live = false; return true;
+          case 0xf5: case 0xf8: fp_flush(true); a.mov_r(0, XCTX, true); a.mov_imm(1, mr == 0xf5); call_host(reinterpret_cast<const void*>(&jit_fprem)); fp_w7_live = false; return true;
+          case 0xf6: fp_vtop = (fp_vtop - 1) & 7; return true;
           case 0xf7: fp_pop(); return true;
           default: return false;
         }
@@ -864,8 +911,8 @@ struct Tr {
           switch (ext) {
             case 0: a.ldr_w(10, XB, e); a.scvtf_dw(0, 10); fp_push(); fp_st(0, 0); return true;
             case 2: case 3: fp_ld(0, 0); a.frintx_d(0, 0); a.fcvtzs_wd(10, 0); a.str_w(10, XB, e); if (ext == 3) fp_pop(); return true;
-            case 5: a.add_uxtw(0, XB, e); call_host(reinterpret_cast<const void*>(&jit_fld80)); fp_reload_top(); fp_push(); fp_st(0, 0); return true;
-            case 7: fp_ld(0, 0); a.add_uxtw(0, XB, e); call_host(reinterpret_cast<const void*>(&jit_fst80)); fp_reload_top(); fp_pop(); return true;
+            case 5: a.add_uxtw(0, XB, e); call_host(reinterpret_cast<const void*>(&jit_fld80)); fp_w7_live = false; fp_push(); fp_st(0, 0); return true;
+            case 7: fp_ld(0, 0); a.add_uxtw(0, XB, e); call_host(reinterpret_cast<const void*>(&jit_fst80)); fp_w7_live = false; fp_pop(); return true;
             default: return false;
           }
         }
@@ -902,6 +949,7 @@ struct Tr {
           }
         }
         if (mr == 0xe0) {   // fnstsw ax
+          fp_sync_mem_top();
           a.ldr_imm(1, 16, XCTX, O_FSW); a.lsr_i(17, 7, 3); a.lsl_i(17, 17, 11); a.orr_r(16, 16, 17); a.bfi(G(0), 16, 0, 16);
           return true;
         }
@@ -1086,16 +1134,18 @@ struct Tr {
       case X86_INS_STD: imm(16, 1); a.str_w_i(16, XCTX, O_DF); return true;
       case X86_INS_JMP: {
         if (nops != 1) return false;
-        if (o[0].type == X86_OP_IMM) { jump_to(uint32_t(o[0].imm), uint32_t(in->address)); *ends_block = true; return true; }
+        if (o[0].type == X86_OP_IMM) { if (fp_block) fp_flush(true); jump_to(uint32_t(o[0].imm), uint32_t(in->address)); *ends_block = true; return true; }
         if (!supported_op(o[0]) || o[0].size != 4) return false;
         int v = ld(o[0], 9);
         if (v != 9) a.mov_r(9, v);
+        if (fp_block) fp_flush(true);
         goto_dispatch_eip_reg(9);
         *ends_block = true; return true;
       }
       case X86_INS_CALL: {
         if (nops != 1) return false;
         if (o[0].type == X86_OP_IMM) {
+          if (fp_block) fp_flush(true);
           imm(10, next); a.sub_imm(G(ESP_G), G(ESP_G), 4); a.str_w(10, XB, G(ESP_G));
           jump_to(uint32_t(o[0].imm), uint32_t(in->address)); *ends_block = true; return true;
         }
@@ -1103,12 +1153,14 @@ struct Tr {
         if (!supported_op(o[0]) || o[0].size != 4) return false;
         int v = ld(o[0], 9);
         if (v != 9) a.mov_r(9, v);
+        if (fp_block) fp_flush(true);
         imm(10, next); a.sub_imm(G(ESP_G), G(ESP_G), 4); a.str_w(10, XB, G(ESP_G));
         goto_dispatch_eip_reg(9);
         *ends_block = true; return true;
       }
       case X86_INS_RET: {
         uint32_t extra = (nops == 1 && o[0].type == X86_OP_IMM) ? uint32_t(o[0].imm) & 0xffff : 0;
+        if (fp_block) fp_flush(true);
         a.ldr_w(9, XB, G(ESP_G));
         if (4 + extra < 4096) a.add_imm(G(ESP_G), G(ESP_G), 4 + extra); else { imm(10, 4 + extra); a.add_r(G(ESP_G), G(ESP_G), 10); }
         goto_dispatch_eip_reg(9, false);
@@ -1118,6 +1170,7 @@ struct Tr {
     }
     if (in->id == X86_INS_JP || in->id == X86_INS_JNP) {
       if (nops != 1 || o[0].type != X86_OP_IMM) return false;
+      if (fp_block) fp_flush(true);
       Label* t = exit_to(uint32_t(o[0].imm), uint32_t(in->address));
       parity_jump(in->id == X86_INS_JP, *t);
       jump_to(next, uint32_t(in->address));
@@ -1125,6 +1178,7 @@ struct Tr {
     }
     if (in->id == X86_INS_JECXZ || in->id == X86_INS_LOOP) {
       if (nops != 1 || o[0].type != X86_OP_IMM) return false;
+      if (fp_block) fp_flush(true);
       Label* t = exit_to(uint32_t(o[0].imm), uint32_t(in->address));
       if (in->id == X86_INS_LOOP) { a.sub_imm(G(1), G(1), 1); a.cbz_label(G(1), *t, true); }
       else a.cbz_label(G(1), *t);
@@ -1134,6 +1188,7 @@ struct Tr {
     if (is_jcc(in->id)) {
       Cond c;
       if (nops != 1 || o[0].type != X86_OP_IMM || !cc_from(strncmp(in->mnemonic, "bnd ", 4) ? in->mnemonic : in->mnemonic + 4, &c)) return false;   // parity jumps -> interpreter; the MPX `bnd` prefix (MSVC /GS cookie check) is a no-op
+      if (fp_block) fp_flush(true);
       a.bcond_label(c, *exit_to(uint32_t(o[0].imm), uint32_t(in->address)));
       jump_to(next, uint32_t(in->address));
       *ends_block = true; return true;
@@ -1168,6 +1223,7 @@ struct Tr {
       if (d->x86.prefix[1] || d->x86.prefix[2] == X86_PREFIX_OPSIZE && sz != 2) return false;
       // DF must be 0: otherwise let the interpreter do it
       Label ok;
+      if (fp_block) fp_flush(true);
       a.ldr_w_i(16, XCTX, O_DF);
       a.cbz_label(16, ok);
       emit_fallback_exit(uint32_t(in->address));
@@ -1177,7 +1233,6 @@ struct Tr {
       a.add_uxtw(0, XB, G(7));
       if (stos) { a.mov_r(1, G(0)); a.mov_r(2, 14); imm(3, sz); call_host(reinterpret_cast<const void*>(&jit_rep_stos)); }
       else { a.add_uxtw(1, XB, G(6)); if (sz == 4) a.lsl_i(2, 14, 2); else if (sz == 2) a.lsl_i(2, 14, 1); else a.mov_r(2, 14); call_host(reinterpret_cast<const void*>(&jit_rep_movs)); }
-      if (fp_block) fp_reload_top();
       // advance: edi += count*sz (esi too for movs); ecx = 0 for rep (ecx itself survives the call: guest regs are callee-saved)
       if (rep) { if (sz == 4) a.lsl_i(15, G(1), 2); else if (sz == 2) a.lsl_i(15, G(1), 1); else a.mov_r(15, G(1)); } else imm(15, sz);
       a.add_r(G(7), G(7), 15);
@@ -1234,7 +1289,6 @@ struct Tr {
         call_host(reinterpret_cast<const void*>(&jit_popfd));
       }
       a.ldr_w_i(16, XCTX, O_NZCV); a.msr_nzcv(16);
-      if (fp_block) fp_reload_top();
       return true;
     }
     if (!xmm_operand && (in->id == X86_INS_SCASB || in->id == X86_INS_CMPSB || in->id == X86_INS_CMPSD) && (d->x86.prefix[0] == X86_PREFIX_REPNE || d->x86.prefix[0] == X86_PREFIX_REP) && !d->x86.prefix[1]) {
@@ -1247,7 +1301,6 @@ struct Tr {
       if (scas) { a.mov_r(1, G(7)); a.mov_r(2, G(1)); a.logic_imm(0, 3, G(0), 0xff); call_host(reinterpret_cast<const void*>(&jit_repne_scasb)); }
       else if (cmpsd) { a.mov_r(1, G(6)); a.mov_r(2, G(7)); a.mov_r(3, G(1)); call_host(reinterpret_cast<const void*>(&jit_repe_cmpsd)); }
       else { a.mov_r(1, G(6)); a.mov_r(2, G(7)); a.mov_r(3, G(1)); call_host(reinterpret_cast<const void*>(&jit_repe_cmpsb)); }
-      if (fp_block) fp_reload_top();
       a.ldr_w_i(G(7), XCTX, 28); a.ldr_w_i(G(1), XCTX, 4);
       if (!scas) a.ldr_w_i(G(6), XCTX, 24);
       if (cmpsd) {
@@ -1747,6 +1800,7 @@ void Jit::emit_stubs() {
   a.stp_d(8, 9, 31, 96); a.stp_d(10, 11, 31, 112); a.stp_d(12, 13, 31, 128); a.stp_d(14, 15, 31, 144);
   a.mov_r(XCTX, 0, true);
   a.ldr_x_i(XB, XCTX, O_BASE);
+  a.ldr_x_i(XTBL, XCTX, O_TBL);
   a.ldp_w(19, 20, XCTX, 0); a.ldp_w(21, 22, XCTX, 8); a.ldp_w(23, 24, XCTX, 16); a.ldp_w(25, 26, XCTX, 24);
   a.ldr_w_i(16, XCTX, O_NZCV); a.msr_nzcv(16);
   a.br(1);
@@ -1858,7 +1912,6 @@ Block* Jit::translate(uint32_t eip) {
   bool ended = false;
   size_t done = 0;
   for (size_t i = 0; i < cnt; i++) { uint8_t xo, xm; if (Tr::is_x87_opcode(&ins[i], &xo, &xm) && xo != 0x9b) tr.fp_block = true; }
-  if (tr.fp_block) tr.fp_reload_top();
   for (size_t i = 0; i < cnt; i++) {
     tr.cur = i;
     // Collapse `push ss; pop ss` (0x16 0x17, e.g. 0xcb73f2: 87% of remaining Unicorn fallbacks) into a 0-instruction no-op.
@@ -1869,6 +1922,7 @@ Block* Jit::translate(uint32_t eip) {
     uint32_t* mark = tr.a.p;
     if (!tr.translate_one(&ins[i], &ends)) {
       tr.a.p = mark;   // discard any partial output for this instruction
+      if (tr.fp_block) tr.fp_flush(true);
       tr.emit_fallback_exit(uint32_t(ins[i].address));
       ended = true; done = i;
       break;
@@ -1878,6 +1932,7 @@ Block* Jit::translate(uint32_t eip) {
   }
   if (!ended) {   // ran out of decoded instructions: continue at the next one
     uint32_t next = uint32_t(ins[done - 1].address + ins[done - 1].size);
+    if (tr.fp_block) tr.fp_flush(true);
     tr.jump_to(next, uint32_t(ins[done - 1].address));
   }
   static const bool order_log = getenv("GTA_JIT_ORDER") != nullptr;   // dev: first-execution order of blocks (diff two runs to find where they diverge)
@@ -2032,8 +2087,7 @@ void Jit::install_fast_thunk(uint32_t addr, const FastThunk& ft) {
   Label miss;
   a.logic_imm(0, 10, 9, (1u << kTblBits) - 1);
   a.lsl_i(10, 10, 4);
-  a.ldr_x_i(11, XCTX, O_TBL);
-  a.add_r(10, 10, 11, false, 0, 0, true);
+  a.add_r(10, XTBL, 10, false, 0, 0, true);
   a.ldp_x(11, 12, 10, 0);
   a.eor_r(11, 11, 9);
   a.cbz_label(11, miss, true);

@@ -977,6 +977,170 @@ API("saif", Control87, 0) {
   return 0x037f;
 });
 
+static inline void rw_store_vec3(float* dst, float32x4_t v) {
+  vst1_f32(dst, vget_low_f32(v));
+  dst[2] = vgetq_lane_f32(v, 2);
+}
+
+static inline void rw_skin_one_vert(
+    const float* m, const float* __restrict sp, float* __restrict dp,
+    const float* __restrict sn, float* __restrict dn) {
+  float32x4_t c0 = vld1q_f32(m + 0);
+  float32x4_t c1 = vld1q_f32(m + 4);
+  float32x4_t c2 = vld1q_f32(m + 8);
+  float32x4_t c3 = vld1q_f32(m + 12);
+  float32x4_t p = vfmaq_n_f32(c3, c0, sp[0]);
+  p = vfmaq_n_f32(p, c1, sp[1]);
+  p = vfmaq_n_f32(p, c2, sp[2]);
+  rw_store_vec3(dp, p);
+  if (sn) {
+    float32x4_t nr = vmulq_n_f32(c0, sn[0]);
+    nr = vfmaq_n_f32(nr, c1, sn[1]);
+    nr = vfmaq_n_f32(nr, c2, sn[2]);
+    rw_store_vec3(dn, nr);
+  }
+}
+
+// Native RenderWare _rpSkinIntelSSERigidBlend (0x7caad0): single-matrix rigid skinning.
+static uint32_t ft_RwSkinRigid(Ctx* c, uint8_t* base) {
+  uint32_t n = ft_arg(c, base, 0);
+  if (!n) return 0;
+  const float* m = reinterpret_cast<const float*>(base + ft_arg(c, base, 1));
+  uint32_t dp_p = ft_arg(c, base, 2);
+  uint32_t sp_p = ft_arg(c, base, 3);
+  uint32_t dn_p = ft_arg(c, base, 4);
+  uint32_t sn_p = ft_arg(c, base, 5);
+  uint32_t stride = ft_arg(c, base, 6);
+  float32x4_t c0 = vld1q_f32(m + 0);
+  float32x4_t c1 = vld1q_f32(m + 4);
+  float32x4_t c2 = vld1q_f32(m + 8);
+  float32x4_t c3 = vld1q_f32(m + 12);
+  const float* sp = reinterpret_cast<const float*>(base + sp_p);
+  uint8_t* dp = base + dp_p;
+  if (sn_p) {
+    const float* sn = reinterpret_cast<const float*>(base + sn_p);
+    uint8_t* dn = base + dn_p;
+    for (uint32_t i = 0; i < n; i++, sp += 3, sn += 3, dp += stride, dn += stride) {
+      float32x4_t p = vfmaq_n_f32(c3, c0, sp[0]);
+      p = vfmaq_n_f32(p, c1, sp[1]);
+      p = vfmaq_n_f32(p, c2, sp[2]);
+      rw_store_vec3(reinterpret_cast<float*>(dp), p);
+      float32x4_t nr = vmulq_n_f32(c0, sn[0]);
+      nr = vfmaq_n_f32(nr, c1, sn[1]);
+      nr = vfmaq_n_f32(nr, c2, sn[2]);
+      rw_store_vec3(reinterpret_cast<float*>(dn), nr);
+    }
+  } else {
+    for (uint32_t i = 0; i < n; i++, sp += 3, dp += stride) {
+      float32x4_t p = vfmaq_n_f32(c3, c0, sp[0]);
+      p = vfmaq_n_f32(p, c1, sp[1]);
+      p = vfmaq_n_f32(p, c2, sp[2]);
+      rw_store_vec3(reinterpret_cast<float*>(dp), p);
+    }
+  }
+  return 0;
+}
+
+// Native RenderWare _rpSkinIntelSSEIndexedRigidBlend (0x7cab80): 1 bone index per vertex.
+static uint32_t ft_RwSkinIndexedRigid(Ctx* c, uint8_t* base) {
+  uint32_t n = ft_arg(c, base, 0);
+  if (!n) return 0;
+  const uint8_t* idx = base + ft_arg(c, base, 1);
+  const uint8_t* mats = base + ft_arg(c, base, 2);
+  uint32_t dp_p = ft_arg(c, base, 3);
+  uint32_t sp_p = ft_arg(c, base, 4);
+  uint32_t dn_p = ft_arg(c, base, 5);
+  uint32_t sn_p = ft_arg(c, base, 6);
+  uint32_t stride = ft_arg(c, base, 7);
+  const float* sp = reinterpret_cast<const float*>(base + sp_p);
+  uint8_t* dp = base + dp_p;
+  if (sn_p) {
+    const float* sn = reinterpret_cast<const float*>(base + sn_p);
+    uint8_t* dn = base + dn_p;
+    for (uint32_t i = 0; i < n; i++, idx += 4, sp += 3, sn += 3, dp += stride, dn += stride) {
+      const float* m = reinterpret_cast<const float*>(mats + (uint32_t(*idx) << 6));
+      rw_skin_one_vert(m, sp, reinterpret_cast<float*>(dp), sn, reinterpret_cast<float*>(dn));
+    }
+  } else {
+    for (uint32_t i = 0; i < n; i++, idx += 4, sp += 3, dp += stride) {
+      const float* m = reinterpret_cast<const float*>(mats + (uint32_t(*idx) << 6));
+      rw_skin_one_vert(m, sp, reinterpret_cast<float*>(dp), nullptr, nullptr);
+    }
+  }
+  return 0;
+}
+
+// Native RenderWare _rpSkinIntelSSEMatrixBlend (0x7cac60): up to 4 weighted bones per vertex.
+static uint32_t ft_RwSkinMatrixBlend(Ctx* c, uint8_t* base) {
+  uint32_t n = ft_arg(c, base, 0);
+  if (!n) return 0;
+  const float* w = reinterpret_cast<const float*>(base + ft_arg(c, base, 1));
+  const uint8_t* idx = base + ft_arg(c, base, 2);
+  const uint8_t* mats = base + ft_arg(c, base, 3);
+  uint32_t dp_p = ft_arg(c, base, 4);
+  uint32_t sp_p = ft_arg(c, base, 5);
+  uint32_t dn_p = ft_arg(c, base, 6);
+  uint32_t sn_p = ft_arg(c, base, 7);
+  uint32_t stride = ft_arg(c, base, 8);
+  const float* sp = reinterpret_cast<const float*>(base + sp_p);
+  uint8_t* dp = base + dp_p;
+  const float* sn = sn_p ? reinterpret_cast<const float*>(base + sn_p) : nullptr;
+  uint8_t* dn = sn_p ? (base + dn_p) : nullptr;
+  for (uint32_t i = 0; i < n; i++, w += 4, idx += 4, sp += 3, dp += stride) {
+    float32x4_t c0, c1, c2, c3;
+    float w0 = w[0];
+    const float* m0 = reinterpret_cast<const float*>(mats + (uint32_t(idx[0]) << 6));
+    if (w0 >= 1.0f) {
+      c0 = vld1q_f32(m0 + 0);
+      c1 = vld1q_f32(m0 + 4);
+      c2 = vld1q_f32(m0 + 8);
+      c3 = vld1q_f32(m0 + 12);
+    } else {
+      float w1 = w[1], w2 = w[2], w3 = w[3];
+      const float* m1 = reinterpret_cast<const float*>(mats + (uint32_t(idx[1]) << 6));
+      c0 = vmulq_n_f32(vld1q_f32(m0 + 0), w0);
+      c1 = vmulq_n_f32(vld1q_f32(m0 + 4), w0);
+      c2 = vmulq_n_f32(vld1q_f32(m0 + 8), w0);
+      c3 = vmulq_n_f32(vld1q_f32(m0 + 12), w0);
+      c0 = vfmaq_n_f32(c0, vld1q_f32(m1 + 0), w1);
+      c1 = vfmaq_n_f32(c1, vld1q_f32(m1 + 4), w1);
+      c2 = vfmaq_n_f32(c2, vld1q_f32(m1 + 8), w1);
+      c3 = vfmaq_n_f32(c3, vld1q_f32(m1 + 12), w1);
+      if (w2 > 0.0f) {
+        const float* m2 = reinterpret_cast<const float*>(mats + (uint32_t(idx[2]) << 6));
+        c0 = vfmaq_n_f32(c0, vld1q_f32(m2 + 0), w2);
+        c1 = vfmaq_n_f32(c1, vld1q_f32(m2 + 4), w2);
+        c2 = vfmaq_n_f32(c2, vld1q_f32(m2 + 8), w2);
+        c3 = vfmaq_n_f32(c3, vld1q_f32(m2 + 12), w2);
+        if (w3 > 0.0f) {
+          const float* m3 = reinterpret_cast<const float*>(mats + (uint32_t(idx[3]) << 6));
+          c0 = vfmaq_n_f32(c0, vld1q_f32(m3 + 0), w3);
+          c1 = vfmaq_n_f32(c1, vld1q_f32(m3 + 4), w3);
+          c2 = vfmaq_n_f32(c2, vld1q_f32(m3 + 8), w3);
+          c3 = vfmaq_n_f32(c3, vld1q_f32(m3 + 12), w3);
+        }
+      }
+    }
+    float32x4_t p = vfmaq_n_f32(c3, c0, sp[0]);
+    p = vfmaq_n_f32(p, c1, sp[1]);
+    p = vfmaq_n_f32(p, c2, sp[2]);
+    rw_store_vec3(reinterpret_cast<float*>(dp), p);
+    if (sn) {
+      float32x4_t nr = vmulq_n_f32(c0, sn[0]);
+      nr = vfmaq_n_f32(nr, c1, sn[1]);
+      nr = vfmaq_n_f32(nr, c2, sn[2]);
+      rw_store_vec3(reinterpret_cast<float*>(dn), nr);
+      sn += 3;
+      dn += stride;
+    }
+  }
+  return 0;
+}
+
+API("saif", RwSkinRigid, 0) { return 0; });
+API("saif", RwSkinIndexedRigid, 0) { return 0; });
+API("saif", RwSkinMatrixBlend, 0) { return 0; });
+
 API("saif", EntityGetIsTouching, 2) {
   return 0;
 });
@@ -1223,6 +1387,24 @@ void apply_guest_patches(Runtime& rt) {
       mc[0] = 0xe9; int32_t rj = int32_t(t - (0x82e8a7u + 5)); memcpy(mc + 1, &rj, 4);
     } else {
       fprintf(stderr, "[patch] Control87 intrinsic: bytes differ, not applied\n");
+    }
+    struct { uint32_t va; const char* name; FastThunkFn fn; const uint8_t* pat; size_t len; } skin_hooks[] = {
+      {0x7caad0u, "RwSkinRigid", ft_RwSkinRigid,
+        (const uint8_t*)"\x55\x8b\xec\x53\x56\x57", 6},
+      {0x7cab80u, "RwSkinIndexedRigid", ft_RwSkinIndexedRigid,
+        (const uint8_t*)"\x55\x8b\xec\x53\x56\x57", 6},
+      {0x7cac60u, "RwSkinMatrixBlend", ft_RwSkinMatrixBlend,
+        (const uint8_t*)"\x53\x8b\xdc\x51\x83\xe4\xf0\x83\xc4\x04\x55\x8b\xec\x83\xec\x18", 16},
+    };
+    for (auto& sk : skin_hooks) {
+      uint8_t* ms = rt.g.ptr(sk.va);
+      if (!memcmp(ms, sk.pat, sk.len)) {
+        uint32_t t = rt.make_thunk("saif", sk.name);
+        rt.register_fast_thunk(t, sk.fn, 0);
+        ms[0] = 0xe9; int32_t rj = int32_t(t - (sk.va + 5)); memcpy(ms + 1, &rj, 4);
+      } else {
+        fprintf(stderr, "[patch] %s intrinsic: bytes differ, not applied\n", sk.name);
+      }
     }
   }
   for (auto& p : patches) {

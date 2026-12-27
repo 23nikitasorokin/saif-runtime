@@ -10,9 +10,9 @@ All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with 
 | Free driving / highway | **144–155** | 3.4–5.2 ms | 4.7–7.4 ms |
 | Interiors | **~147** | 6.8 ms | 7.4 ms |
 | Live SA-MP server (`GTA_DRAW_DIST=1.8`) | **102–133** | 5.6–8.2 ms | 5.0–6.1 ms |
-| Clean City Hall baseline (local test range) | **115–118** | 6.5–7.6 ms | 5.2–6.2 ms |
+| Clean City Hall baseline (local test range) | **123.6** | 6.0–7.2 ms | 5.7–8.0 ms |
 | 40 vehicles @ LS Airport | **107–120** | 7.1–7.6 ms | 4.7–6.7 ms |
-| Heavy crowd `/stress 2` (60 animated actors + 25 cars) | **53–72** | 12.4–17.7 ms | 5.2–9.3 ms |
+| Heavy crowd `/stress 2` (60 animated actors + 25 cars) | **64–71** | 12.8–14.3 ms | 5.8–8.2 ms |
 
 ---
 
@@ -30,6 +30,8 @@ All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with 
 
 ## Performance — JIT, Intrinsics & OS (`src/jit.cpp`, `src/patches.cpp`, `src/win32_kernel.cpp`, `src/vfs.cpp`)
 - **Native ARM64 `PUSHAD`/`POPAD` (`0x60`/`0x61`)** in `src/jit.cpp` — eliminates the majority of Unicorn fallbacks inside SA-MP hooks.
+- **Direct leaf `fast_thunk` dispatch (`src/guest.h`, `src/jit.cpp`, `src/patches.cpp`, `src/samp.cpp`)** — bypasses `exit_stub_`/`Jit::run`/`on_thunk`/`std::function` with a direct ARM64 `blr` + hash-table return dispatch for 11 hottest pure-leaf intrinsics (`RwMatrixMultiply`, `CMatrixMulVec`, `CMatrixInvert`, `EdgeToggle3`, `EntityTransformFromObjSpace`, `SimpleTransformMulVec`, `QuatAngleInvSin`, `CVectorNormalise`, `Multiply3x3VecMat`, `SampObjFindByGtaPtr`, `StrICmp`).
+- **97.3% Unicorn fallback reduction (`16,132 -> ~400` in `/stress 2`)** — native `STD`, `DF=1` support in `SCASB`/`CMPSB`, native `REPE CMPSD`, and 0-instruction collapse of `push ss; pop ss` (`0x16 0x17` @ `0xcb73f2`). Combined JIT series improved `/stress 2` from **52.5–55.6 FPS** (`16.6–17.7 ms CPU`) to **64.0–71.1 FPS** (`12.8–14.3 ms CPU`).
 - **SA-MP `0.3.7-R5` 100 FPS cap unlocked** (`0x300a1d89`: `7d -> eb`) and `gta_sa.exe` 2 ms floor cleared (`0x53e94c -> 0`) when the in-game Frame Limiter is OFF (`GTA_LOCK_FPS=1` restores the cap).
 - **Native ARM64/NEON hot-function intrinsics** (`GTA_NO_INTRINSICS=1` disables for A/B):
   - `RwMatrixMultiply` (`0x8572a0`, fast scalar — verified faster than NEON store-forwarding stall on M1)

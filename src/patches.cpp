@@ -340,21 +340,93 @@ static uint32_t ft_TestSphereTriangle(Ctx* c, uint8_t* base) {
   }
   return (dist < r) ? 1u : 0u;
 }
-static uint32_t ft_ProcessLineTriPrecheck(Ctx* c, uint8_t* base) {
-  uint32_t line_p  = ft_arg(c, base, 1);
-  uint32_t plane_p = ft_arg(c, base, 4);
-  if (line_p < 0x10000 || plane_p < 0x10000) return 1;
-  const int16_t* pl = reinterpret_cast<const int16_t*>(base + plane_p);
-  const float* ln = reinterpret_cast<const float*>(base + line_p);
+static uint32_t ft_Control87(Ctx* c, uint8_t* base) {
+  static uint16_t s_cw = 0x037f;   // default x87 CW
+  uint32_t new_val = ft_arg(c, base, 0);
+  uint32_t mask    = ft_arg(c, base, 1);
+  uint16_t old_cw  = s_cw;
+  s_cw = uint16_t((new_val & mask) | (old_cw & ~mask));
+  return uint32_t(int32_t(int16_t(old_cw)));
+}
+static uint32_t ft_TestLineTriangle(Ctx* c, uint8_t* base) {
+  uint32_t line_p  = ft_arg(c, base, 0);
+  uint32_t verts_p = ft_arg(c, base, 1);
+  uint32_t tri_p   = ft_arg(c, base, 2);
+  uint32_t plane_p = ft_arg(c, base, 3);
+  if (line_p < 0x10000 || verts_p < 0x10000 || tri_p < 0x10000 || plane_p < 0x10000) return 0u;
   constexpr float kInv4096 = 1.0f / 4096.0f;
   constexpr float kInv128  = 1.0f / 128.0f;
+  const int16_t* pl = reinterpret_cast<const int16_t*>(base + plane_p);
+  const float* ln = reinterpret_cast<const float*>(base + line_p);
   float nx = float(pl[0]) * kInv4096;
   float ny = float(pl[1]) * kInv4096;
   float nz = float(pl[2]) * kInv4096;
   float d  = float(pl[3]) * kInv128;
-  float d0 = ((nx * ln[0] + ny * ln[1]) + nz * ln[2]) - d;
-  float d1 = ((nz * ln[6] + ny * ln[5]) + nx * ln[4]) - d;
-  if (d0 * d1 > 0.0f && fabsf(d0) > 1e-5f && fabsf(d1) > 1e-5f) return 0u;
+  float sx = ln[0], sy = ln[1], sz = ln[2];
+  float ex = ln[4], ey = ln[5], ez = ln[6];
+  float d0 = ((nx * sx + ny * sy) + nz * sz) - d;
+  float d1 = ((nz * ez + ny * ey) + nx * ex) - d;
+  if (!(d1 * d0 <= 0.0f)) return 0u;
+
+  float dx = ex - sx, dy = ey - sy, dz = ez - sz;
+  float denom = (dz * nz + dy * ny) + dx * nx;
+  if (denom == 0.0f) return 0u;
+  float t = -d0 / denom;
+  float hx = sx + dx * t;
+  float hy = sy + dy * t;
+  float hz = sz + dz * t;
+
+  const uint16_t* tri = reinterpret_cast<const uint16_t*>(base + tri_p);
+  const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
+  const int16_t* p0 = verts + uint32_t(tri[0]) * 3;
+  const int16_t* p1 = verts + uint32_t(tri[1]) * 3;
+  const int16_t* p2 = verts + uint32_t(tri[2]) * 3;
+  uint8_t orient = base[plane_p + 8];
+  if (orient > 5) return 0u;
+
+  float pu, pv, au, av, bu, bv, cu, cv;
+  switch (orient) {
+    case 0:
+      pu = hy; pv = hz;
+      au = float(p0[1]) * kInv128; av = float(p0[2]) * kInv128;
+      bu = float(p1[1]) * kInv128; bv = float(p1[2]) * kInv128;
+      cu = float(p2[1]) * kInv128; cv = float(p2[2]) * kInv128;
+      break;
+    case 1:
+      pu = hy; pv = hz;
+      au = float(p0[1]) * kInv128; av = float(p0[2]) * kInv128;
+      bu = float(p2[1]) * kInv128; bv = float(p2[2]) * kInv128;
+      cu = float(p1[1]) * kInv128; cv = float(p1[2]) * kInv128;
+      break;
+    case 2:
+      pu = hz; pv = hx;
+      au = float(p0[2]) * kInv128; av = float(p0[0]) * kInv128;
+      bu = float(p1[2]) * kInv128; bv = float(p1[0]) * kInv128;
+      cu = float(p2[2]) * kInv128; cv = float(p2[0]) * kInv128;
+      break;
+    case 3:
+      pu = hz; pv = hx;
+      au = float(p0[2]) * kInv128; av = float(p0[0]) * kInv128;
+      bu = float(p2[2]) * kInv128; bv = float(p2[0]) * kInv128;
+      cu = float(p1[2]) * kInv128; cv = float(p1[0]) * kInv128;
+      break;
+    case 4:
+      pu = hx; pv = hy;
+      au = float(p0[0]) * kInv128; av = float(p0[1]) * kInv128;
+      bu = float(p1[0]) * kInv128; bv = float(p1[1]) * kInv128;
+      cu = float(p2[0]) * kInv128; cv = float(p2[1]) * kInv128;
+      break;
+    case 5:
+    default:
+      pu = hx; pv = hy;
+      au = float(p0[0]) * kInv128; av = float(p0[1]) * kInv128;
+      bu = float(p2[0]) * kInv128; bv = float(p2[1]) * kInv128;
+      cu = float(p1[0]) * kInv128; cv = float(p1[1]) * kInv128;
+      break;
+  }
+  if (((cv - av) * (pu - au) - (cu - au) * (pv - av)) < 0.0f) return 0u;
+  if (((pu - au) * (bv - av) - (pv - av) * (bu - au)) > 0.0f) return 0u;
+  if (((bv - cv) * (pu - cu) - (pv - cv) * (bu - cu)) < 0.0f) return 0u;
   return 1u;
 }
 static uint32_t ft_EntityGetIsTouching(Ctx* c, uint8_t* base) {
@@ -854,6 +926,10 @@ API("saif", GetAnimBlock, -1) {
   return 0;
 });
 
+API("saif", Control87, 0) {
+  return 0x037f;
+});
+
 API("saif", EntityGetIsTouching, 2) {
   return 0;
 });
@@ -1039,23 +1115,21 @@ void apply_guest_patches(Runtime& rt) {
       fprintf(stderr, "[patch] TestSphereTriangle intrinsic: bytes differ, not applied\n");
     }
     if (!memcmp(ml, line_fn, sizeof line_fn)) {
-      // Use heap_alloc instead of virtual_alloc so vm_top_ stays at 0x30000000 for samp.dll!
-      uint32_t cur = rt.g.heap_alloc(0x100);
-      if (cur) {
-        uint32_t t = rt.make_thunk("saif", "ProcessLineTriPrecheck");
-        rt.register_fast_thunk(t, ft_ProcessLineTriPrecheck, 0);
-        uint8_t* s = rt.g.ptr(cur);
-        // call t; test al,al; jne +1; ret; sub esp,0x28; mov edx,[esp+0x38]; jmp 0x413ac7
-        s[0] = 0xe8; int32_t r0 = int32_t(t - (cur + 5)); memcpy(s + 1, &r0, 4);
-        s[5] = 0x84; s[6] = 0xc0; s[7] = 0x75; s[8] = 0x01; s[9] = 0xc3;
-        static const uint8_t pro[7] = {0x83, 0xec, 0x28, 0x8b, 0x54, 0x24, 0x38};
-        memcpy(s + 10, pro, 7);
-        s[17] = 0xe9; int32_t r1 = int32_t(0x413ac7u - (cur + 22)); memcpy(s + 18, &r1, 4);
-        ml[0] = 0xe9; int32_t rj = int32_t(cur - (0x413ac0u + 5)); memcpy(ml + 1, &rj, 4);
-        ml[5] = 0x90; ml[6] = 0x90;
-      }
+      uint32_t t = rt.make_thunk("saif", "ProcessLineTriPrecheck");
+      rt.register_fast_thunk(t, ft_TestLineTriangle, 0);
+      ml[0] = 0xe9; int32_t rj = int32_t(t - (0x413ac0u + 5)); memcpy(ml + 1, &rj, 4);
+      ml[5] = 0x90; ml[6] = 0x90;
     } else {
-      fprintf(stderr, "[patch] ProcessLineTriPrecheck intrinsic: bytes differ, not applied\n");
+      fprintf(stderr, "[patch] TestLineTriangle intrinsic: bytes differ, not applied\n");
+    }
+    static const uint8_t cw_fn[] = {0x55, 0x8b, 0xec, 0x51, 0x9b, 0xd9, 0x7d, 0xfc};   // push ebp; mov ebp,esp; push ecx; fstcw [ebp-4]
+    uint8_t* mc = rt.g.ptr(0x82e8a7);
+    if (!memcmp(mc, cw_fn, sizeof cw_fn)) {
+      uint32_t t = rt.make_thunk("saif", "Control87");
+      rt.register_fast_thunk(t, ft_Control87, 0);
+      mc[0] = 0xe9; int32_t rj = int32_t(t - (0x82e8a7u + 5)); memcpy(mc + 1, &rj, 4);
+    } else {
+      fprintf(stderr, "[patch] Control87 intrinsic: bytes differ, not applied\n");
     }
   }
   for (auto& p : patches) {

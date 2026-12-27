@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -47,7 +48,7 @@ class Guest {
   uint32_t heap_top_ = 0x10000000, heap2_top_ = kHeap2Base, vm_top_ = 0x30000000;
   std::vector<std::pair<uint32_t, uint32_t>> big_;   // [user start, chunk end) of big live chunks
   std::map<uint32_t, uint32_t> free_addr_;          // free chunk address -> total size (for coalescing)
-  std::multimap<uint32_t, uint32_t> free_size_;     // free chunk total size -> address (best fit)
+  std::set<std::pair<uint32_t, uint32_t>> free_size_; // (total size, address) for O(log N) best fit and erase
   void free_insert(uint32_t p, uint32_t total);
   void free_erase(uint32_t p, uint32_t total);
   void heap_report();

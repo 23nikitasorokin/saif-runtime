@@ -35,7 +35,7 @@ void Guest::map(uint32_t addr, uint32_t size) {
 uint32_t Guest::heap_alloc(uint32_t size, bool zero) {
   uint32_t total = (size + 8 + 15) & ~15u;
   uint32_t p;
-  auto it = free_size_.lower_bound(total);   // best fit, split off the remainder
+  auto it = free_size_.lower_bound({total, 0});   // best fit, split off the remainder
   if (it != free_size_.end()) {
     p = it->second;
     uint32_t have = it->first;
@@ -106,7 +106,7 @@ void Guest::free_insert(uint32_t p, uint32_t total) {
 }
 void Guest::free_erase(uint32_t p, uint32_t total) {
   free_addr_.erase(p);
-  for (auto r = free_size_.equal_range(total); r.first != r.second; ++r.first) if (r.first->second == p) { free_size_.erase(r.first); break; }
+  free_size_.erase({total, p});
 }
 void Guest::heap_report() {
   uint64_t freeb = 0; for (auto& f : free_addr_) freeb += f.second;

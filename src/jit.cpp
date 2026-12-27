@@ -1669,6 +1669,15 @@ struct Tr {
   }
   bool mul1(const cs_insn* in, bool is_signed) {
     const cs_x86_op* o = in->detail->x86.operands;
+    if (in->detail->x86.op_count == 1 && supported_op(o[0]) && o[0].size == 1) {   // al * r/m8 -> ax
+      if (live_flag(F_C | F_O | F_S | F_Z | F_P)) return false;
+      int s = ld(o[0], 10);
+      if (is_signed) { a.sxtb(11, G(0)); a.sxtb(12, s); }
+      else { a.uxtb(11, G(0)); a.uxtb(12, s); }
+      a.mul(12, 11, 12);
+      a.bfi(G(0), 12, 0, 16);
+      return true;
+    }
     if (in->detail->x86.op_count != 1 || !supported_op(o[0]) || o[0].size != 4) return false;
     if (live_flag(F_C | F_O | F_S | F_Z | F_P)) return false;
     int s = ld(o[0], 10);

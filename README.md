@@ -2,6 +2,7 @@
 
 ![License](https://img.shields.io/badge/license-GPL--2.0-blue)
 ![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-black)
+[![Changelog](https://img.shields.io/badge/changelog-vs%20v3.0.5-2ea44f)](CHANGELOG.md)
 
 ## Saif (SA-MP Performance & Stability Fork)
 

@@ -9,6 +9,8 @@ void input_fill_keyboard(uint8_t* buf, size_t n);
 void input_fill_mouse(uint8_t* buf, size_t n);
 // Win32 GetKeyState: high bit set while the virtual key is down.
 int16_t input_vk_state(int vk);
+// Win32 GetAsyncKeyState: high bit while down, low bit (0x0001) once per press since the last call.
+int16_t input_vk_async_state(int vk);
 
 // Fed by the platform layer.
 void input_key(int sdl_scancode, bool down);

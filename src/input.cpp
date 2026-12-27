@@ -14,6 +14,7 @@ bool input_is_ready() { return g_ready; }
 
 static uint8_t g_dik[256];
 static uint8_t g_vk[256];
+static uint8_t g_vk_pressed[256];
 static float g_dx, g_dy, g_dz;
 static uint8_t g_buttons[8];
 
@@ -92,10 +93,12 @@ void input_key(int sc, bool down) {
   if (sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI) v = 0x11;
   if (v) {
     // shift/ctrl/alt map two physical keys to one VK: recompute from both
+    bool was = g_vk[v] != 0;
     g_vk[v] = down ? 1 : 0;
     if (v == 0x10) g_vk[v] = g_dik[42] || g_dik[54];
     if (v == 0x11) g_vk[v] = g_dik[29] || g_dik[157] || g_dik[219] || g_dik[220];   // Cmd acts as Ctrl for text shortcuts
     if (v == 0x12) g_vk[v] = g_dik[56] || g_dik[184];
+    if (g_vk[v] && !was) g_vk_pressed[v] = 1;
   }
 }
 void input_mouse_motion(float dx, float dy) { g_dx += dx; g_dy += dy; }
@@ -105,14 +108,17 @@ void input_mouse_button(int b, bool down) {
   int idx = b == 1 ? 0 : b == 3 ? 1 : b == 2 ? 2 : b - 1;  // SDL: 1 left, 2 middle, 3 right -> DI: 0 left, 1 right, 2 middle
   if (idx >= 0 && idx < 8) g_buttons[idx] = down ? 0x80 : 0;
   int vk = idx == 0 ? 1 : idx == 1 ? 2 : idx == 2 ? 4 : 0;   // GetKeyState(VK_LBUTTON/RBUTTON/MBUTTON)
-  if (vk) g_vk[vk] = down ? 1 : 0;
+  if (vk) {
+    if (down && !g_vk[vk]) g_vk_pressed[vk] = 1;
+    g_vk[vk] = down ? 1 : 0;
+  }
 }
 void input_mouse_wheel(float dy) {
   static const bool log = getenv("GTA_INPUT_LOG") != nullptr;
   if (log) fprintf(stderr, "[input] wheel dy=%f\n", dy);
   g_dz = std::clamp(g_dz + dy * 120.0f, -360.0f, 360.0f);   // bounded so unpolled wheel input can't pile up
 }
-void input_focus_lost() { memset(g_dik, 0, sizeof g_dik); memset(g_vk, 0, sizeof g_vk); memset(g_buttons, 0, sizeof g_buttons); }
+void input_focus_lost() { memset(g_dik, 0, sizeof g_dik); memset(g_vk, 0, sizeof g_vk); memset(g_vk_pressed, 0, sizeof g_vk_pressed); memset(g_buttons, 0, sizeof g_buttons); }
 
 void input_fill_keyboard(uint8_t* buf, size_t n) {
   memcpy(buf, g_dik, n < 256 ? n : 256);
@@ -128,5 +134,14 @@ void input_fill_mouse(uint8_t* buf, size_t n) {
   if (n > 12) memcpy(buf + 12, g_buttons, n - 12 < 8 ? n - 12 : 8);
 }
 int16_t input_vk_state(int vk) { return (vk >= 0 && vk < 256 && g_vk[vk]) ? int16_t(0x8000) : 0; }
+int16_t input_vk_async_state(int vk) {
+  if (vk < 0 || vk >= 256) return 0;
+  int16_t r = g_vk[vk] ? int16_t(0x8000) : 0;
+  if (g_vk_pressed[vk]) {
+    g_vk_pressed[vk] = 0;
+    r |= 1;
+  }
+  return r;
+}
 
 }  // namespace gta

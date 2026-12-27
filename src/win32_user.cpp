@@ -101,7 +101,7 @@ API("user32", MapVirtualKeyA, 2) {
   if (type == 2) return (code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') ? code : code == 0x20 ? 0x20 : 0;   // VK -> unshifted char (letters upper-case, as Win32)
   return 0;
 });
-API("user32", GetAsyncKeyState, 1) { return uint16_t(input_vk_state(rt.arg(0))); });
+API("user32", GetAsyncKeyState, 1) { return uint16_t(input_vk_async_state(rt.arg(0))); });
 API("user32", GetKeyState, 1) { return uint16_t(input_vk_state(rt.arg(0))); });
 API("user32", GetKeyboardLayout, 1) { return 0x04090409; });
 API("user32", SystemParametersInfoA, 4) {

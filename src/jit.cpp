@@ -146,17 +146,30 @@ extern "C" void jit_rep_stos(uint8_t* dst, uint32_t value, uint32_t count, uint3
 
 extern "C" uint32_t jit_pushfd(Ctx* c) { return make_eflags(*c); }
 extern "C" void jit_popfd(Ctx* c, uint32_t ef) { set_from_eflags(*c, ef); }
-// repne scasb: results go to c->r (edi, ecx); c->pad0 = al | last_mem << 8
+// repne scasb: results go to c->r (edi, ecx); c->pad0 = al | last_mem << 8 (supports DF=0 and DF=1)
 extern "C" void jit_repne_scasb(Ctx* c, uint32_t edi, uint32_t ecx, uint32_t al) {
   const uint8_t* m = reinterpret_cast<const uint8_t*>(c->base); uint32_t last = 0;
-  while (ecx) { last = m[edi++]; ecx--; if (last == (al & 0xff)) break; }
+  int32_t step = c->df ? -1 : 1;
+  while (ecx) { last = m[edi]; edi = uint32_t(int32_t(edi) + step); ecx--; if (last == (al & 0xff)) break; }
   c->r[7] = edi; c->r[1] = ecx; c->pad0 = (al & 0xff) | (last << 8);
 }
-// repe cmpsb: c->pad0 = [esi] | [edi] << 8
+// repe cmpsb: c->pad0 = [esi] | [edi] << 8 (supports DF=0 and DF=1)
 extern "C" void jit_repe_cmpsb(Ctx* c, uint32_t esi, uint32_t edi, uint32_t ecx) {
   const uint8_t* m = reinterpret_cast<const uint8_t*>(c->base); uint32_t x = 0, y = 0;
-  while (ecx) { x = m[esi++]; y = m[edi++]; ecx--; if (x != y) break; }
+  int32_t step = c->df ? -1 : 1;
+  while (ecx) { x = m[esi]; y = m[edi]; esi = uint32_t(int32_t(esi) + step); edi = uint32_t(int32_t(edi) + step); ecx--; if (x != y) break; }
   c->r[6] = esi; c->r[7] = edi; c->r[1] = ecx; c->pad0 = x | (y << 8);
+}
+// repe cmpsd: compares 32-bit dwords; sets c->r[6]=esi, c->r[7]=edi, c->r[1]=ecx, c->pad0=x, c->lastres=y (supports DF=0 and DF=1)
+extern "C" void jit_repe_cmpsd(Ctx* c, uint32_t esi, uint32_t edi, uint32_t ecx) {
+  const uint8_t* m = reinterpret_cast<const uint8_t*>(c->base); uint32_t x = 0, y = 0;
+  int32_t step = c->df ? -4 : 4;
+  while (ecx) {
+    memcpy(&x, m + esi, 4); memcpy(&y, m + edi, 4);
+    esi = uint32_t(int32_t(esi) + step); edi = uint32_t(int32_t(edi) + step); ecx--;
+    if (x != y) break;
+  }
+  c->r[6] = esi; c->r[7] = edi; c->r[1] = ecx; c->pad0 = x; c->lastres = y;
 }
 
 
@@ -1059,6 +1072,7 @@ struct Tr {
       case X86_INS_DIV: return div1(in, false);
       case X86_INS_IDIV: return div1(in, true);
       case X86_INS_CLD: a.str_w_i(31, XCTX, O_DF); return true;
+      case X86_INS_STD: imm(16, 1); a.str_w_i(16, XCTX, O_DF); return true;
       case X86_INS_JMP: {
         if (nops != 1) return false;
         if (o[0].type == X86_OP_IMM) { jump_to(uint32_t(o[0].imm), uint32_t(in->address)); *ends_block = true; return true; }
@@ -1212,27 +1226,30 @@ struct Tr {
       if (fp_block) fp_reload_top();
       return true;
     }
-    if ((in->id == X86_INS_SCASB || in->id == X86_INS_CMPSB) && (d->x86.prefix[0] == X86_PREFIX_REPNE || d->x86.prefix[0] == X86_PREFIX_REP) && !d->x86.prefix[1]) {
+    if (!xmm_operand && (in->id == X86_INS_SCASB || in->id == X86_INS_CMPSB || in->id == X86_INS_CMPSD) && (d->x86.prefix[0] == X86_PREFIX_REPNE || d->x86.prefix[0] == X86_PREFIX_REP) && !d->x86.prefix[1]) {
       bool scas = in->id == X86_INS_SCASB;
+      bool cmpsd = in->id == X86_INS_CMPSD;
       if (scas != (d->x86.prefix[0] == X86_PREFIX_REPNE)) return false;
-      Label ok, done;
-      a.ldr_w_i(16, XCTX, O_DF);
-      a.cbz_label(16, ok);
-      emit_fallback_exit(uint32_t(in->address));
-      a.bind(ok);
+      Label done;
       a.cbz_label(G(1), done);      // ecx == 0: nothing executes, flags unchanged
       a.mov_r(0, XCTX, true);
       if (scas) { a.mov_r(1, G(7)); a.mov_r(2, G(1)); a.logic_imm(0, 3, G(0), 0xff); call_host(reinterpret_cast<const void*>(&jit_repne_scasb)); }
+      else if (cmpsd) { a.mov_r(1, G(6)); a.mov_r(2, G(7)); a.mov_r(3, G(1)); call_host(reinterpret_cast<const void*>(&jit_repe_cmpsd)); }
       else { a.mov_r(1, G(6)); a.mov_r(2, G(7)); a.mov_r(3, G(1)); call_host(reinterpret_cast<const void*>(&jit_repe_cmpsb)); }
       if (fp_block) fp_reload_top();
       a.ldr_w_i(G(7), XCTX, 28); a.ldr_w_i(G(1), XCTX, 4);
       if (!scas) a.ldr_w_i(G(6), XCTX, 24);
-      a.ldr_w_i(10, XCTX, 60);
-      a.logic_imm(0, 11, 10, 0xff); a.lsr_i(10, 10, 8); a.logic_imm(0, 10, 10, 0xff);
-      a.sub_r(12, 11, 10); keep_lastres(12);
-      a.lsl_i(11, 11, 24); a.lsl_i(10, 10, 24);
-      a.sub_r(31, 11, 10, true);
-      if (live_flag(F_C)) {}   // cmp leaves C = !CF, which is the convention
+      if (cmpsd) {
+        a.ldr_w_i(11, XCTX, 60); a.ldr_w_i(10, XCTX, O_LASTRES);
+        a.sub_r(12, 11, 10, true); keep_lastres(12);
+        a.sub_r(31, 11, 10, true);
+      } else {
+        a.ldr_w_i(10, XCTX, 60);
+        a.logic_imm(0, 11, 10, 0xff); a.lsr_i(10, 10, 8); a.logic_imm(0, 10, 10, 0xff);
+        a.sub_r(12, 11, 10); keep_lastres(12);
+        a.lsl_i(11, 11, 24); a.lsl_i(10, 10, 24);
+        a.sub_r(31, 11, 10, true);
+      }
       a.bind(done);
       return true;
     }

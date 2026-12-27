@@ -240,56 +240,29 @@ static uint32_t ft_EdgeToggle3(Ctx* c, uint8_t* base) {
   memcpy(&v1, base + orig_esp + 0x14, 2);
   memcpy(&v2, base + orig_esp + 0x20, 2);
   uint32_t n = *cnt;
-  // Single-pass 3-edge NEON silhouette toggle: scans p[0..n) ONCE instead of 3 times (~3x less memory traffic).
-  const uint32_t k1[3] = { uint32_t(v0) | (uint32_t(v2) << 16), uint32_t(v2) | (uint32_t(v1) << 16), uint32_t(v1) | (uint32_t(v0) << 16) };
-  const uint32_t k2[3] = { uint32_t(v2) | (uint32_t(v0) << 16), uint32_t(v1) | (uint32_t(v2) << 16), uint32_t(v0) | (uint32_t(v1) << 16) };
-  uint32_t rem = 7;   // bitmask of unmatched edges (bits 0, 1, 2)
-  uint32x4_t vk10 = vdupq_n_u32(k1[0]), vk20 = vdupq_n_u32(k2[0]);
-  uint32x4_t vk11 = vdupq_n_u32(k1[1]), vk21 = vdupq_n_u32(k2[1]);
-  uint32x4_t vk12 = vdupq_n_u32(k1[2]), vk22 = vdupq_n_u32(k2[2]);
-  uint32_t i = 0;
-  while (i + 4 <= n && rem) {
-    uint32x4_t v = vld1q_u32(p + i);
-    uint32x4_t m = vdupq_n_u32(0);
-    if (rem & 1) m = vorrq_u32(m, vorrq_u32(vceqq_u32(v, vk10), vceqq_u32(v, vk20)));
-    if (rem & 2) m = vorrq_u32(m, vorrq_u32(vceqq_u32(v, vk11), vceqq_u32(v, vk21)));
-    if (rem & 4) m = vorrq_u32(m, vorrq_u32(vceqq_u32(v, vk12), vceqq_u32(v, vk22)));
-    if (vmaxvq_u32(m)) {
-      bool removed = false;
-      for (uint32_t j = 0; j < 4 && (i + j) < n; j++) {
-        uint32_t e = p[i + j];
-        for (int k = 0; k < 3; k++) {
-          if ((rem & (1u << k)) && (e == k1[k] || e == k2[k])) {
-            rem &= ~(1u << k);
-            if (n > 1) p[i + j] = p[n - 1];
-            n--;
-            removed = true;
-            break;
-          }
+  auto toggle_one = [&](uint16_t a, uint16_t b) {
+    uint32_t k1 = uint32_t(a) | (uint32_t(b) << 16);
+    uint32_t k2 = uint32_t(b) | (uint32_t(a) << 16);
+    uint32_t i = 0;
+    uint32x4_t vk1 = vdupq_n_u32(k1), vk2 = vdupq_n_u32(k2);
+    for (; i + 4 <= n; i += 4) {
+      uint32x4_t v = vld1q_u32(p + i);
+      uint32x4_t m = vorrq_u32(vceqq_u32(v, vk1), vceqq_u32(v, vk2));
+      if (vmaxvq_u32(m)) {
+        for (uint32_t j = 0; j < 4; j++) {
+          uint32_t idx = i + j;
+          if (p[idx] == k1 || p[idx] == k2) { if (n > 1) p[idx] = p[n - 1]; n--; return; }
         }
-        if (removed) break;   // re-test p[i..i+4) so swapped-in p[n-1] is never skipped
-      }
-      if (removed) continue;
-    }
-    i += 4;
-  }
-  while (i < n && rem) {
-    uint32_t e = p[i];
-    bool removed = false;
-    for (int k = 0; k < 3; k++) {
-      if ((rem & (1u << k)) && (e == k1[k] || e == k2[k])) {
-        rem &= ~(1u << k);
-        if (n > 1) p[i] = p[n - 1];
-        n--;
-        removed = true;
-        break;
       }
     }
-    if (!removed) i++;
-  }
-  if (rem & 1) p[n++] = k1[0];
-  if (rem & 2) p[n++] = k1[1];
-  if (rem & 4) p[n++] = k1[2];
+    for (; i < n; i++) {
+      if (p[i] == k1 || p[i] == k2) { if (n > 1) p[i] = p[n - 1]; n--; return; }
+    }
+    p[n++] = k1;
+  };
+  toggle_one(v0, v2);
+  toggle_one(v2, v1);
+  toggle_one(v1, v0);
   *cnt = uint16_t(n);
   return 0;
 }

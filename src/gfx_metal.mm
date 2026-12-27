@@ -1188,7 +1188,6 @@ struct MetalGfx : Gfx {
       if (f == F_A8) d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleRed);
       if (f == F_A8L8) d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleRed, MTLTextureSwizzleRed, MTLTextureSwizzleGreen);
       if (f == F_X8R8G8B8 || f == F_X1R5G5B5 || f == F_X4R4G4B4 || f == F_R5G6B5) d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleOne);
-      if (t.t) enc_drain();
       t.t = [dev newTextureWithDescriptor:d];
     }
     std::vector<uint32_t> tmp;
@@ -1932,7 +1931,6 @@ struct MetalGfx : Gfx {
             id<MTLBuffer> nb = [dev newBufferWithLength:size_t(count) * sizeof(HVtx) options:MTLResourceStorageModeShared];
             if (ent->buf && ent->count == count) { memcpy(nb.contents, ent->buf.contents, size_t(count) * sizeof(HVtx)); n_cow++; }
             else if (hi - lo < count) { lo = 0; hi = count; }   // a fresh buffer must be filled completely
-            if (ent->buf) enc_drain();
             ent->buf = nb;
           }
           convert_vertices(l, vsrc, vstr, lo, hi - lo, (HVtx*)ent->buf.contents + lo);
@@ -1962,7 +1960,6 @@ struct MetalGfx : Gfx {
               id<MTLBuffer> nb = [dev newBufferWithLength:ib->size options:MTLResourceStorageModeShared];
               if (ie.buf && !ifull) { memcpy(nb.contents, ie.buf.contents, ib->size); n_cow++; }
               else { ilo = 0; ihi = ib->size; if (ie.buf) ie.restart = false; ie.restart = false; }
-              if (ie.buf) enc_drain();
               ie.buf = nb;
             }
             if (ihi > ilo) {

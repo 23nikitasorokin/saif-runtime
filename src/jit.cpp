@@ -366,7 +366,10 @@ extern "C" void jit_fst80(double v, uint8_t* p) { to_f80(v, p); }
 static bool no_trans(char c) { static const char* e = getenv("GTA_JIT_NO_TRANS"); return e && strchr(e, c); }
 
 // ---- translator ----------------------------------------------------------------------------------------------
-struct Tail { Label entry; uint32_t target; bool backward; };
+struct Tail {
+  Label entry; uint32_t target; bool backward;
+  bool has_fp = false; int fp_vtop = 0, fp_mem_vtop = 0; bool fp_dirty[8] = {};
+};
 
 struct Tr {
   Jit& j;
@@ -421,9 +424,31 @@ struct Tr {
     }
   }
 
+  void fp_flush_snapshot(const Tail& t) {   // called at Tail entry: spills dirty FPU slots without touching NZCV
+    bool any = t.fp_vtop != t.fp_mem_vtop;
+    for (int r = 0; r < 8 && !any; r++) any = t.fp_dirty[r];
+    if (!any) return;
+    a.ldr_w_i(7, XCTX, O_FTOP);
+    for (int r = 0; r < 8; r++) if (t.fp_dirty[r]) {
+      int diff = (r - t.fp_mem_vtop) & 7;
+      if (diff == 0) a.add_uxtw(17, XCTX, 7);
+      else { a.add_imm(16, 7, 8 * diff); a.logic_imm(0, 16, 16, 63); a.add_uxtw(17, XCTX, 16); }
+      a.str_d_i(8 + r, 17, 80);
+    }
+    if (t.fp_vtop != t.fp_mem_vtop) {
+      int delta = (t.fp_vtop - t.fp_mem_vtop) & 7;
+      if (delta) { a.add_imm(7, 7, 8 * delta); a.logic_imm(0, 7, 7, 63); }
+      a.str_w_i(7, XCTX, O_FTOP);
+    }
+  }
+
   // exits to guest code: returns a label to branch to (resolved in emit_tails)
-  Label* exit_to(uint32_t target, uint32_t from_addr) {
+  Label* exit_to(uint32_t target, uint32_t from_addr, bool snapshot_fp = false) {
     Tail* t = new Tail; t->target = target; t->backward = target <= from_addr;
+    if (snapshot_fp && fp_block) {
+      t->has_fp = true; t->fp_vtop = fp_vtop; t->fp_mem_vtop = fp_mem_vtop;
+      for (int r = 0; r < 8; r++) t->fp_dirty[r] = fp_dirty[r];
+    }
     tails.push_back(t);
     return &t->entry;
   }
@@ -434,6 +459,7 @@ struct Tr {
   void emit_tails() {
     for (Tail* t : tails) {
       a.bind(t->entry);
+      if (t->has_fp) fp_flush_snapshot(*t);
       emit_exit(t);
       delete t;
     }
@@ -1188,6 +1214,10 @@ struct Tr {
     if (is_jcc(in->id)) {
       Cond c;
       if (nops != 1 || o[0].type != X86_OP_IMM || !cc_from(strncmp(in->mnemonic, "bnd ", 4) ? in->mnemonic : in->mnemonic + 4, &c)) return false;   // parity jumps -> interpreter; the MPX `bnd` prefix (MSVC /GS cookie check) is a no-op
+      if (cur + 1 < n) {
+        a.bcond_label(c, *exit_to(uint32_t(o[0].imm), uint32_t(in->address), true));
+        *ends_block = false; return true;
+      }
       if (fp_block) fp_flush(true);
       a.bcond_label(c, *exit_to(uint32_t(o[0].imm), uint32_t(in->address)));
       jump_to(next, uint32_t(in->address));
@@ -1851,16 +1881,24 @@ Block* Jit::translate(uint32_t eip) {
   }
   size_t n = cs_disasm(g_cs, code, std::min<size_t>(kBlockMaxInsns * 15, avail), eip, kBlockMaxInsns, &ins);
   if (n == 0) { fprintf(stderr, "[jit] cannot decode at 0x%08x\n", eip); exit(1); }
-  // find the block extent: up to and including the first control transfer
-  size_t cnt = 0;
+  // find the block extent: allow falling through up to 4 forward JCCs into straight-line superblocks
+  size_t cnt = 0, jcc_cnt = 0;
   for (; cnt < n; cnt++) {
     unsigned id = ins[cnt].id;
+    if (!check_mode && is_jcc(id) && id != X86_INS_JP && id != X86_INS_JNP &&
+        ins[cnt].detail->x86.operands[0].type == X86_OP_IMM &&
+        uint32_t(ins[cnt].detail->x86.operands[0].imm) > uint32_t(ins[cnt].address) &&
+        jcc_cnt < 4) {
+      jcc_cnt++;
+      continue;
+    }
     if (id == X86_INS_JMP || id == X86_INS_CALL || id == X86_INS_RET || is_jcc(id) || id == X86_INS_JECXZ || id == X86_INS_LOOP || id == X86_INS_INT3 || id == X86_INS_HLT) { cnt++; break; }
   }
   if (cnt > n) cnt = n;
   tr.ins = ins; tr.n = cnt; tr.start = eip;
   // liveness of flags after each instruction (backward pass)
   tr.live.assign(cnt + 1, 0);
+  std::vector<uint8_t> after(cnt + 1);
   g_scan_spans.clear();
   uint32_t last_end = uint32_t(ins[cnt - 1].address + ins[cnt - 1].size);
   uint8_t out_live = 0;
@@ -1872,11 +1910,14 @@ Block* Jit::translate(uint32_t eip) {
     else out_live = succ_live(this, rt_, last_end, 0);
   }
   tr.live[cnt] = out_live;
-  for (size_t i = cnt; i-- > 0;) tr.live[i] = uint8_t(flag_reads(&ins[i]) | (tr.live[i + 1] & ~flag_writes(&ins[i])));
-  // live[i] above is "live BEFORE i"; the translator wants "live AFTER i"
-  std::vector<uint8_t> after(cnt + 1);
-  for (size_t i = 0; i < cnt; i++) after[i] = tr.live[i + 1];
   after[cnt] = out_live;
+  for (size_t i = cnt; i-- > 0;) {
+    uint8_t s_after = tr.live[i + 1];
+    if (i + 1 < cnt && is_jcc(ins[i].id) && ins[i].detail->x86.operands[0].type == X86_OP_IMM)
+      s_after |= succ_live(this, rt_, uint32_t(ins[i].detail->x86.operands[0].imm), 1);
+    after[i] = s_after;
+    tr.live[i] = uint8_t(flag_reads(&ins[i]) | (s_after & ~flag_writes(&ins[i])));
+  }
   tr.live = after;
 
   size_t room = 256 * 1024;

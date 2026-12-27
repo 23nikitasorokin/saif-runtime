@@ -1217,19 +1217,20 @@ static uint32_t ft_ShadowCopyQuads(Ctx* c, uint8_t* base) {
     uint16_t* dst_i = reinterpret_cast<uint16_t*>(base + 0xc4b958 + ni * 2u);
     const uint32_t* src = reinterpret_cast<const uint32_t*>(base + edi_p - 0x18u);
     uint16_t idx = uint16_t(ni);
-    for (uint32_t q = 0; q < batch; q++, src += 18) {
+    for (uint32_t q = 0; q < batch; q++, src += 18, dst_i += 6, dst_v += 6 * 0x24u, idx = uint16_t(idx + 6)) {
       __builtin_prefetch(src + 36);
-      for (uint16_t k = 0; k < 6; k++) {
-        dst_i[k] = uint16_t(idx + k);
-        uint32_t* dv = reinterpret_cast<uint32_t*>(dst_v);
-        dv[0] = src[k * 3 + 0];
-        dv[1] = src[k * 3 + 1];
-        dv[2] = src[k * 3 + 2];
-        dv[6] = color;
-        dst_v += 0x24;
+      __builtin_prefetch(dst_v + 432, 1);
+      uint64x2_t iv = {uint64_t(idx) | (uint64_t(uint16_t(idx + 1)) << 16) | (uint64_t(uint16_t(idx + 2)) << 32) | (uint64_t(uint16_t(idx + 3)) << 48), 0};
+      memcpy(dst_i, &iv, 8);
+      uint32_t i45 = uint32_t(uint16_t(idx + 4)) | (uint32_t(uint16_t(idx + 5)) << 16);
+      memcpy(dst_i + 4, &i45, 4);
+      uint8_t* dvp = dst_v;
+      for (int k = 0; k < 6; k++, dvp += 0x24) {
+        uint64_t xy; memcpy(&xy, src + k * 3, 8);
+        memcpy(dvp, &xy, 8);
+        memcpy(dvp + 8, src + k * 3 + 2, 4);
+        memcpy(dvp + 24, &color, 4);
       }
-      dst_i += 6;
-      idx = uint16_t(idx + 6);
     }
     edi_p += batch * 0x48u;
     nv += batch * 6u;

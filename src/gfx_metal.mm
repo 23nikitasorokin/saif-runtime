@@ -820,7 +820,7 @@ struct MetalGfx : Gfx {
   id<MTLRenderPipelineState> blit_pso = nil;
   id<MTLSamplerState> blit_smp = nil;
   uint32_t w = 0, h = 0;
-  bool pend_clear_c = false, pend_clear_d = false;
+  bool pend_clear_c = false, pend_clear_z = false, pend_clear_s = false;
   MTLClearColor pend_color{0, 0, 0, 1};
   double pend_z = 1.0;
   uint32_t pend_stencil = 0;
@@ -929,7 +929,7 @@ struct MetalGfx : Gfx {
 
   // Render targets. Key 0 = the backbuffer; otherwise the id of the render-target texture (or of a CreateRenderTarget surface).
   // The members color/depth/w/h/pend_* always describe the *current* target; set_target() swaps them.
-  struct Tgt { id<MTLTexture> color = nil, depth = nil; uint32_t w = 0, h = 0; bool pc = true, pd = true; MTLClearColor pcol{0, 0, 0, 1}; double pz = 1.0; uint32_t pst = 0; };
+  struct Tgt { id<MTLTexture> color = nil, depth = nil; uint32_t w = 0, h = 0; bool pc = true, pz_clear = true, ps_clear = true; MTLClearColor pcol{0, 0, 0, 1}; double pz = 1.0; uint32_t pst = 0; };
   std::unordered_map<uint32_t, Tgt> tgts;
   uint32_t cur_tgt = 0;
 
@@ -949,7 +949,7 @@ struct MetalGfx : Gfx {
     MTLTextureDescriptor* z = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:t.w height:t.h mipmapped:NO];
     z.usage = MTLTextureUsageRenderTarget; z.storageMode = MTLStorageModePrivate;
     t.depth = [dev newTextureWithDescriptor:z];
-    t.pc = t.pd = true;
+    t.pc = t.pz_clear = t.ps_clear = true;
     {   // a render target sampled before anything rendered into it must read as transparent, not as uninitialised GPU memory
       id<MTLCommandBuffer> icb = [queue commandBuffer];
       MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -965,10 +965,10 @@ struct MetalGfx : Gfx {
     if (key == cur_tgt) return;
     end_pass();
     Tgt& c = tgts[cur_tgt];
-    c.pc = pend_clear_c; c.pd = pend_clear_d; c.pcol = pend_color; c.pz = pend_z; c.pst = pend_stencil;
+    c.pc = pend_clear_c; c.pz_clear = pend_clear_z; c.ps_clear = pend_clear_s; c.pcol = pend_color; c.pz = pend_z; c.pst = pend_stencil;
     Tgt* n = ensure_tgt(key);
     color = n->color; depth = n->depth; w = n->w; h = n->h;
-    pend_clear_c = n->pc; pend_clear_d = n->pd; pend_color = n->pcol; pend_z = n->pz; pend_stencil = n->pst;
+    pend_clear_c = n->pc; pend_clear_z = n->pz_clear; pend_clear_s = n->ps_clear; pend_color = n->pcol; pend_z = n->pz; pend_stencil = n->pst;
     cur_tgt = key;
   }
   static bool gpu_target(uint32_t id) {   // surfaces/textures that live on the GPU (backbuffer, render targets)
@@ -991,7 +991,7 @@ struct MetalGfx : Gfx {
     D3DObj::Level& l = owner->lv[dlv];
     if (!l.data) return;
     @autoreleasepool {
-      if (pend_clear_c || pend_clear_d) pass();
+      if (pend_clear_c || pend_clear_z || pend_clear_s) pass();
       end_pass();
       id<MTLTexture> st = override_tex;
       if (!st) { Tgt* sT = ensure_tgt(tgt_key(src)); st = sT->color; }
@@ -1048,7 +1048,7 @@ struct MetalGfx : Gfx {
     @autoreleasepool {
       uint32_t sk = tgt_key(src), dk = tgt_key(dst);
       if (sk == dk) return;
-      if (pend_clear_c || pend_clear_d) pass();   // apply a pending clear of the current target before it is read
+      if (sk == cur_tgt && (pend_clear_c || pend_clear_z || pend_clear_s)) pass();   // apply a pending clear of the current target before it is read
       end_pass();
       Tgt* sT = ensure_tgt(sk); Tgt* dT = ensure_tgt(dk);
       if (!sT->color || !dT->color) return;
@@ -1148,9 +1148,9 @@ struct MetalGfx : Gfx {
     MTLTextureDescriptor* z = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:W height:H mipmapped:NO];
     z.usage = MTLTextureUsageRenderTarget; z.storageMode = MTLStorageModePrivate;
     depth = [dev newTextureWithDescriptor:z];
-    pend_clear_c = pend_clear_d = true;
+    pend_clear_c = pend_clear_z = pend_clear_s = true;
     Tgt& bb = tgts[0];
-    bb.color = color; bb.depth = depth; bb.w = W; bb.h = H; bb.pc = bb.pd = true;
+    bb.color = color; bb.depth = depth; bb.w = W; bb.h = H; bb.pc = bb.pz_clear = bb.ps_clear = true;
     cur_tgt = 0;
   }
 
@@ -1232,11 +1232,11 @@ struct MetalGfx : Gfx {
     rp.colorAttachments[0].clearColor = pend_color;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     rp.depthAttachment.texture = depth; rp.stencilAttachment.texture = depth;
-    rp.depthAttachment.loadAction = pend_clear_d ? MTLLoadActionClear : MTLLoadActionLoad;
-    rp.stencilAttachment.loadAction = pend_clear_d ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.depthAttachment.loadAction = pend_clear_z ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.stencilAttachment.loadAction = pend_clear_s ? MTLLoadActionClear : MTLLoadActionLoad;
     rp.depthAttachment.clearDepth = pend_z; rp.stencilAttachment.clearStencil = pend_stencil;
     rp.depthAttachment.storeAction = MTLStoreActionStore; rp.stencilAttachment.storeAction = MTLStoreActionStore;
-    pend_clear_c = pend_clear_d = false;
+    pend_clear_c = pend_clear_z = pend_clear_s = false;
     enc = [cb renderCommandEncoderWithDescriptor:rp];
     ec.valid = false;
     ec.raw_const_bound = false;
@@ -1247,12 +1247,10 @@ struct MetalGfx : Gfx {
 
   void clear(const D3DState& st, uint32_t flags, uint32_t c, float z, uint32_t stencil, uint32_t, const int32_t*) override {
     set_target(st.render_target);
-    @autoreleasepool {
-      if (enc) end_pass();  // restart the pass so the load actions can clear
-      if (flags & 1) { pend_clear_c = true; pend_color = MTLClearColorMake(((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0, (c >> 24) / 255.0); }
-      if (flags & 6) { pend_clear_d = true; pend_z = z; pend_stencil = stencil; }
-      pass();
-    }
+    if (enc) end_pass();  // restart the pass so the load actions can clear
+    if (flags & 1) { pend_clear_c = true; pend_color = MTLClearColorMake(((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0, (c >> 24) / 255.0); }
+    if (flags & 2) { pend_clear_z = true; pend_z = z; }
+    if (flags & 4) { pend_clear_s = true; pend_stencil = stencil; }
   }
 
   void* get_texture_raw(Runtime& rt, uint32_t id) {
@@ -1984,7 +1982,7 @@ struct MetalGfx : Gfx {
     if (skip_rt && tgt_key(st.render_target) != 0) { skipped_rt++; return; }
     if (static const char* rtd = getenv("GTA_RT_STATS"); rtd && st.textures[0] && d3d_obj(st.textures[0]).is_rt && frames % 120 == 1 && tgt_key(st.render_target) == 0) {   // debug: how much of a sampled render-target texture is non-transparent
       static uint64_t lastf = 0; if (lastf != frames) { lastf = frames; @autoreleasepool {
-        if (pend_clear_c || pend_clear_d) pass();
+        if (pend_clear_c || pend_clear_z || pend_clear_s) pass();
         end_pass();
         Tgt* sT = ensure_tgt(tgt_key(st.textures[0]));
         if (sT->color) { id<MTLTexture> t = sT->color; uint32_t w = uint32_t(t.width), h = uint32_t(t.height);
@@ -2003,7 +2001,7 @@ struct MetalGfx : Gfx {
       if (!done && !probe_frame && frames >= strtoull(pr, nullptr, 10)) probe_frame = frames;
       if (probe_frame && frames == probe_frame && !done) {
         @autoreleasepool {
-          if (pend_clear_c || pend_clear_d) pass();
+          if (pend_clear_c || pend_clear_z || pend_clear_s) pass();
           end_pass();
           Tgt* sT = ensure_tgt(0);
           if (sT->color) { id<MTLTexture> t = sT->color; uint32_t w = uint32_t(t.width), h = uint32_t(t.height);
@@ -2500,14 +2498,15 @@ struct MetalGfx : Gfx {
         id<CAMetalDrawable> dr = [layer nextDrawable];
         nd_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - nt0).count());
         if (dr) {
+          float sx = float(dw) / w, sy = float(dh) / h, s = std::min(sx, sy);
+          float rw = w * s / dw, rh = h * s / dh;  // normalised size of the letterboxed image
+          bool full_cover = (rw >= 0.9999f && rh >= 0.9999f);
           MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
           rp.colorAttachments[0].texture = dr.texture;
-          rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+          rp.colorAttachments[0].loadAction = full_cover ? MTLLoadActionDontCare : MTLLoadActionClear;
           rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
           rp.colorAttachments[0].storeAction = MTLStoreActionStore;
           id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-          float sx = float(dw) / w, sy = float(dh) / h, s = std::min(sx, sy);
-          float rw = w * s / dw, rh = h * s / dh;  // normalised size of the letterboxed image
           float rect[4] = {(1 - rw) / 2, (1 - rh) / 2, rw, rh};
           [e setRenderPipelineState:blit_pso];
           [e setVertexBytes:rect length:sizeof rect atIndex:0];

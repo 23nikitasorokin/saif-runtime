@@ -234,7 +234,8 @@ void samp_tick(Runtime& rt) {
     }
     // Remove SA-MP 0.3.7-R5's hardcoded ~100 FPS cap (`if (dt < 11) Sleep(10 - dt)`) when the in-game Frame Limiter is OFF,
     // and clear the 2 ms floor SA-MP writes to 0x53e94c. When Frame Limiter is ON in Display Settings, /fpslimit still works.
-    if (!getenv("GTA_LOCK_FPS")) {
+    static const bool lock_fps = getenv("GTA_LOCK_FPS") != nullptr;
+    if (!lock_fps) {
       static bool fps_unlock_done = false;
       static bool min_ft_done = false;
       if (!fps_unlock_done) {
@@ -282,7 +283,8 @@ void samp_tick(Runtime& rt) {
       }
     }
     // Native CObjectPool::FindFromGtaPtr (0x300129d0) — #1 hottest loop inside samp.dll at City Hall.
-    if (!getenv("GTA_NO_INTRINSICS")) {
+    static const bool no_intr = getenv("GTA_NO_INTRINSICS") != nullptr;
+    if (!no_intr) {
       static bool objfind_hook_done = false;
       if (!objfind_hook_done) {
         uint8_t* site = rt.g.ptr(0x300129d0);
@@ -302,7 +304,7 @@ void samp_tick(Runtime& rt) {
     }
     // Conservative GangZone radar pre-cull at CGame::DrawGangZone (0x300a1440).
     // Skips off-radar zones before entering GTA:SA's x87 DrawAreaOnRadar (0x5853d0).
-    if (!getenv("GTA_NO_INTRINSICS")) {
+    if (!no_intr) {
       static bool gz_hook_done = false;
       if (!gz_hook_done) {
         uint8_t* site = rt.g.ptr(0x300a1440);
@@ -513,7 +515,8 @@ void samp_tick(Runtime& rt) {
       fprintf(stderr, "[samp]   hook: ebd8=%x ebac=%x eb30=%x eb94=%x ebd0=%x ebd4=%x ebe0=%x eb40=%x\n", rt.g.at<uint32_t>(0x3026ebd8), rt.g.at<uint32_t>(0x3026ebac), rt.g.at<uint32_t>(0x3026eb30), rt.g.at<uint32_t>(0x3026eb94), rt.g.at<uint32_t>(0x3026ebd0), rt.g.at<uint32_t>(0x3026ebd4), rt.g.at<uint32_t>(0x3026ebe0), rt.g.at<uint32_t>(0x3026eb40));
       { uint32_t ng = rt.g.at<uint32_t>(0x3026eb94), a = 0, b = 0; if (ng > 0x400000 && ng < 0x70000000) { a = rt.g.at<uint32_t>(ng + 0x3de); if (a > 0x400000 && a < 0x70000000) b = rt.g.at<uint32_t>(a + 0x1c); } if (ng > 0x400000 && ng < 0x70000000) { fprintf(stderr, "[samp]   ng:"); for (uint32_t o = 0; o < 0x600; o += 4) fprintf(stderr, " %x", rt.g.at<uint32_t>(ng + o)); fprintf(stderr, "\n"); }
       fprintf(stderr, "[samp]   hook2: netgame=%x +3de=%x [+1c]=%x menu=%u\n", ng, a, b, rt.g.at<uint8_t>(0xba67a4)); }
-      if (getenv("GTA_FADE_DUMP")) { fprintf(stderr, "[samp]   fadedump c3ef90:"); for (uint32_t a = 0xc3ef90; a < 0xc3efc0; a += 4) fprintf(stderr, " %x", rt.g.at<uint32_t>(a)); fprintf(stderr, " | b7c4c0:"); for (uint32_t a = 0xb7c4c0; a < 0xb7c4d0; a += 4) fprintf(stderr, " %x", rt.g.at<uint32_t>(a)); fprintf(stderr, " | b6fc50:"); for (uint32_t a = 0xb6fc50; a < 0xb6fc70; a += 4) fprintf(stderr, " %x", rt.g.at<uint32_t>(a)); fprintf(stderr, "\n"); }
+      static const bool fade_dump = getenv("GTA_FADE_DUMP") != nullptr;
+    if (fade_dump) { fprintf(stderr, "[samp]   fadedump c3ef90:"); for (uint32_t a = 0xc3ef90; a < 0xc3efc0; a += 4) fprintf(stderr, " %x", rt.g.at<uint32_t>(a)); fprintf(stderr, " | b7c4c0:"); for (uint32_t a = 0xb7c4c0; a < 0xb7c4d0; a += 4) fprintf(stderr, " %x", rt.g.at<uint32_t>(a)); fprintf(stderr, " | b6fc50:"); for (uint32_t a = 0xb6fc50; a < 0xb6fc70; a += 4) fprintf(stderr, " %x", rt.g.at<uint32_t>(a)); fprintf(stderr, "\n"); }
       fprintf(stderr, "[samp]   camfade: alpha=%g fading=%u dir=%u c04=%x c08=%g c00=%x time=%u now=%u\n", rt.g.at<float>(0xb6fc24), rt.g.at<uint8_t>(0xb6f079), rt.g.at<uint16_t>(0xb6fc58), rt.g.at<uint32_t>(0xb6fc2c), rt.g.at<float>(0xb6fc30), rt.g.at<uint32_t>(0xb6fc28), rt.g.at<uint32_t>(0xb6fc68), rt.g.at<uint32_t>(0xb7cb84));
       if (g_jit_hit_n) { fprintf(stderr, "[samp]   hits:"); for (int k = 0; k < g_jit_hit_n; k++) { fprintf(stderr, " %x=%u", g_jit_hit_addr[k], g_jit_hits[k]); g_jit_hits[k] = 0; } fprintf(stderr, "\n"); }
       for (auto& th : rt.threads) fprintf(stderr, "[samp]   thread %u state=%d eip=%08x wake_at=%llu\n", th->id, int(th->state), th->cpu->ctx.eip, (unsigned long long)th->wake_at_ms); }

@@ -177,6 +177,19 @@ static uint32_t ft_CVectorNormalise(Ctx* c, uint8_t* base) {
   v[0] = x * inv; v[1] = y * inv; v[2] = z * inv;
   return 0;
 }
+static uint32_t ft_CrossProduct(Ctx* c, uint8_t* base) {
+  uint32_t out_p = ft_arg(c, base, 0), ap = ft_arg(c, base, 1), bp = ft_arg(c, base, 2);
+  if (out_p < 0x10000 || ap < 0x10000 || bp < 0x10000) return out_p;
+  const float* a = reinterpret_cast<const float*>(base + ap);
+  const float* b = reinterpret_cast<const float*>(base + bp);
+  float* out = reinterpret_cast<float*>(base + out_p);
+  float ax = a[0], ay = a[1], az = a[2];
+  float bx = b[0], by = b[1], bz = b[2];
+  out[0] = bz * ay - az * by;
+  out[1] = az * bx - bz * ax;
+  out[2] = ax * by - bx * ay;
+  return out_p;
+}
 static uint32_t ft_Multiply3x3VecMat(Ctx* c, uint8_t* base) {
   uint32_t out_p = ft_arg(c, base, 0), vp = ft_arg(c, base, 1), mp = ft_arg(c, base, 2);
   if (out_p < 0x10000 || vp < 0x10000 || mp < 0x10000) return out_p;
@@ -602,6 +615,15 @@ void apply_guest_patches(Runtime& rt) {
       rt.register_fast_thunk(t, ft_CVectorNormalise, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x59c910 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] CVectorNormalise intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t cross_fn[] = {0x83, 0xec, 0x0c, 0x8b, 0x4c, 0x24, 0x18, 0x8b, 0x44, 0x24, 0x14, 0xd9, 0x41, 0x08};
+    uint8_t* m = rt.g.ptr(0x59c730);
+    if (!memcmp(m, cross_fn, sizeof cross_fn)) {
+      uint32_t t = rt.make_thunk("saif", "CrossProduct");
+      rt.register_fast_thunk(t, ft_CrossProduct, 0);
+      m[0] = 0xe9; uint32_t rel = t - (0x59c730 + 5); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] CrossProduct intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
     static const uint8_t mul33_fn[] = {0x83, 0xec, 0x0c, 0x8b, 0x4c, 0x24, 0x18, 0x8b, 0x44, 0x24, 0x14, 0xd9, 0x41, 0x04};

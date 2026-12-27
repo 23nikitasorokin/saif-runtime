@@ -544,6 +544,11 @@ void samp_tick(Runtime& rt) {
       put({0x60, 0x80, 0x3d}); imm(flag); put({0x00, 0x0f, 0x84});   // pushad; cmp byte [flag],0; je done (near)
       size_t je = n; n += 4;
       put({0xc6, 0x05}); imm(flag); put({0x00});                  // mov byte [flag],0
+      // Re-check on the guest thread right before rebuilding CJ: if the server already switched to a non-CJ skin
+      // (e.g. skin 230), calling RebuildPlayer here leaves clump==0 and turns the player into a stretched CJ mesh.
+      put({0xa1}); imm(0xb7cd98);                                 // mov eax, [CWorld::Players[0].ped]
+      put({0x85, 0xc0, 0x0f, 0x84}); size_t je_ped = n; n += 4;   // test eax, eax; jz done
+      put({0x66, 0x83, 0x78, 0x22, 0x00, 0x0f, 0x85}); size_t jne_cj = n; n += 4; // cmp word [eax+0x22], 0; jne done
       put({0xa0}); imm(0x5a82c0); put({0xa2}); imm(stub + 0x801);   // mov al,[5a82c0]; mov [saved],al
       put({0xc6, 0x05}); imm(0x5a82c0); put({0x56});               // restore the original first byte (push esi)
       // CJ's default singleplayer outfit (the main script's GIVE_PLAYER_CLOTHES calls before BUILD_PLAYER_MODEL): CPedClothesDesc::SetTextureAndModel(
@@ -559,6 +564,8 @@ void samp_tick(Runtime& rt) {
       put({0x6a, 0x00, 0xff, 0x35}); imm(0xb7cd98); put({0xe8}); imm(0x5a82c0 - (stub + n + 4));   // push 0; push [CWorld::Players[0].ped]; call RebuildPlayer
       put({0x83, 0xc4, 0x08, 0xa0}); imm(stub + 0x801); put({0xa2}); imm(0x5a82c0);   // add esp,8; mov al,[saved]; mov [5a82c0],al
       { uint32_t d = uint32_t(n - je - 4); memcpy(c + je, &d, 4); }
+      { uint32_t d = uint32_t(n - je_ped - 4); memcpy(c + je_ped, &d, 4); }
+      { uint32_t d = uint32_t(n - jne_cj - 4); memcpy(c + jne_cj, &d, 4); }
       // One-shot registration of SAIF client command (/reconnect) via CCmdWindow::AddCmdProc (0x30069770).
       const uint32_t rec_flag = stub + 0x802;
       const uint32_t rec_name = stub + 0xa00;

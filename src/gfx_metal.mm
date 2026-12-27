@@ -36,12 +36,16 @@ using namespace metal;
 
 struct Vtx { float4 pos; float4 nrm; uchar4 col; uchar4 spec; float4 uv01; float4 uv23; };
 struct Light { float4 diffuse, specular, ambient, pos, dir, att, spot; };  // pos.w = type (0 off, 1 point, 2 spot, 3 directional), dir.w = range
-struct VU {
-  float4x4 world, view, proj;
+struct DrawVU {
+  float4x4 world;
   float4x4 tex[4];
-  float4 vp, mat_diff, mat_amb, mat_spec, mat_emis, mat_misc, amb, fog;
+  float4 mat_diff, mat_amb, mat_spec, mat_emis, mat_misc;
   uint4 flags;      // bit0 transformed, 1 lighting, 2 colorvertex, 3 specular enable, 5 local viewer; 8.. diffuse/spec/amb/emis source (2 bits each)
   uint4 tc[4];      // x texcoord index, y gen mode (0 pass, 1 cam normal, 2 cam pos, 3 reflection), z transform count, w projected
+};
+struct SceneVU {
+  float4x4 view, proj;
+  float4 vp, amb, fog;
   Light lights[8];
 };
 struct VOut { float4 pos [[position]]; float4 color [[user(locn0)]]; float4 spec [[user(locn1)]]; float4 uv0 [[user(locn2)]]; float4 uv1 [[user(locn3)]]; float4 uv2 [[user(locn4)]]; float4 uv3 [[user(locn5)]]; float fog [[user(locn6)]]; };
@@ -49,7 +53,7 @@ struct VOut { float4 pos [[position]]; float4 color [[user(locn0)]]; float4 spec
 static float4 pick(uint src, float4 mat, float4 c1, float4 c2) { return src == 1 ? c1 : src == 2 ? c2 : mat; }
 
 template<int Stages>
-inline VOut shade_vs(uint vid, const device Vtx* v, constant VU& u) {
+inline VOut shade_vs(uint vid, const device Vtx* v, constant DrawVU& u, constant SceneVU& su) {
   Vtx in = v[vid];
   VOut o;
   float4 vcol = float4(in.col.zyxw) / 255.0, vspec = float4(in.spec.zyxw) / 255.0;
@@ -57,13 +61,13 @@ inline VOut shade_vs(uint vid, const device Vtx* v, constant VU& u) {
   float4 uvo[4] = {float4(0, 0, 0, 1), float4(0, 0, 0, 1), float4(0, 0, 0, 1), float4(0, 0, 0, 1)};
   o.fog = 1.0;
   if (u.flags.x & 1) {
-    o.pos = float4(in.pos.x / u.vp.x * 2.0 - 1.0, 1.0 - in.pos.y / u.vp.y * 2.0, clamp(in.pos.z, 0.0, 1.0), 1.0);
+    o.pos = float4(in.pos.x / su.vp.x * 2.0 - 1.0, 1.0 - in.pos.y / su.vp.y * 2.0, clamp(in.pos.z, 0.0, 1.0), 1.0);
     o.color = vcol; o.spec = vspec;
     for (int s = 0; s < Stages; s++) uvo[s] = float4(uvs[min(u.tc[s].x & 0xffffu, 3u)].xy, 0, 1);
   } else {
-    float4 pv = u.view * (u.world * float4(in.pos.xyz, 1.0));
-    o.pos = u.proj * pv;
-    float3 n = (u.view * (u.world * float4(in.nrm.xyz, 0.0))).xyz;
+    float4 pv = su.view * (u.world * float4(in.pos.xyz, 1.0));
+    o.pos = su.proj * pv;
+    float3 n = (su.view * (u.world * float4(in.nrm.xyz, 0.0))).xyz;
     float nl = length(n); n = nl > 0.0 ? n / nl : n;
     if (u.flags.x & 2) {
       bool cv = (u.flags.x & 4) != 0;
@@ -73,7 +77,7 @@ inline VOut shade_vs(uint vid, const device Vtx* v, constant VU& u) {
       float4 me = cv ? pick((u.flags.x >> 14) & 3, u.mat_emis, vcol, vspec) : u.mat_emis;
       float3 dsum = 0, asum = 0, ssum = 0;
       for (int i = 0; i < 8; i++) {
-        Light L = u.lights[i];
+        Light L = su.lights[i];
         uint type = uint(L.pos.w);
         if (type == 0) continue;
         float3 ldir; float att = 1.0;
@@ -99,7 +103,7 @@ inline VOut shade_vs(uint vid, const device Vtx* v, constant VU& u) {
           ssum += att * pow(max(dot(n, h), 0.0), u.mat_misc.x) * L.specular.rgb;
         }
       }
-      o.color = float4(saturate(me.rgb + ma.rgb * (u.amb.rgb + asum) + md.rgb * dsum), md.a);
+      o.color = float4(saturate(me.rgb + ma.rgb * (su.amb.rgb + asum) + md.rgb * dsum), md.a);
       o.spec = float4(saturate(ms.rgb * ssum), 0.0);
     } else { o.color = vcol; o.spec = vspec; }
     float3 e = normalize(pv.xyz);
@@ -118,11 +122,11 @@ inline VOut shade_vs(uint vid, const device Vtx* v, constant VU& u) {
         uvo[s] = float4(t.x, t.y, 0, q);
       }
     }
-    if (u.fog.w > 0.0) {
-      float d = abs(pv.z); uint m = uint(u.fog.w); float f = 1.0;
-      if (m == 3) f = (u.fog.y - d) / (u.fog.y - u.fog.x);
-      else if (m == 1) f = exp(-d * u.fog.z);
-      else if (m == 2) f = exp(-(d * u.fog.z) * (d * u.fog.z));
+    if (su.fog.w > 0.0) {
+      float d = abs(pv.z); uint m = uint(su.fog.w); float f = 1.0;
+      if (m == 3) f = (su.fog.y - d) / (su.fog.y - su.fog.x);
+      else if (m == 1) f = exp(-d * su.fog.z);
+      else if (m == 2) f = exp(-(d * su.fog.z) * (d * su.fog.z));
       o.fog = clamp(f, 0.0, 1.0);
     }
   }
@@ -130,9 +134,9 @@ inline VOut shade_vs(uint vid, const device Vtx* v, constant VU& u) {
   return o;
 }
 
-vertex VOut fvs(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant VU& u [[buffer(1)]]) { return shade_vs<4>(vid, v, u); }
-vertex VOut fvs_2s(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant VU& u [[buffer(1)]]) { return shade_vs<2>(vid, v, u); }
-vertex VOut fvs_1s(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant VU& u [[buffer(1)]]) { return shade_vs<1>(vid, v, u); }
+vertex VOut fvs(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant DrawVU& u [[buffer(1)]], constant SceneVU& su [[buffer(2)]]) { return shade_vs<4>(vid, v, u, su); }
+vertex VOut fvs_2s(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant DrawVU& u [[buffer(1)]], constant SceneVU& su [[buffer(2)]]) { return shade_vs<2>(vid, v, u, su); }
+vertex VOut fvs_1s(uint vid [[vertex_id]], const device Vtx* v [[buffer(0)]], constant DrawVU& u [[buffer(1)]], constant SceneVU& su [[buffer(2)]]) { return shade_vs<1>(vid, v, u, su); }
 
 struct FU {
   float4 tfactor, fogcolor, params;  // params: x alpha ref, y alpha func (1..8), z fog enable, w specular enable
@@ -316,10 +320,16 @@ fragment float4 bfs(BOut in [[stage_in]], texture2d<float> tex [[texture(0)]], s
 struct HVtx { float pos[4]; float nrm[4]; uint8_t col[4], spec[4]; uint32_t pad[2]; float uv[8]; };
 static_assert(sizeof(HVtx) == 80, "Vtx layout");
 struct HLight { float diffuse[4], specular[4], ambient[4], pos[4], dir[4], att[4], spot[4]; };
-struct HVU {
-  float world[16], view[16], proj[16], tex[4][16];
-  float vp[4], mat_diff[4], mat_amb[4], mat_spec[4], mat_emis[4], mat_misc[4], amb[4], fog[4];
-  uint32_t flags[4]; uint32_t tc[4][4];
+struct HDrawVU {
+  float world[16];
+  float tex[4][16];
+  float mat_diff[4], mat_amb[4], mat_spec[4], mat_emis[4], mat_misc[4];
+  uint32_t flags[4];
+  uint32_t tc[4][4];
+};
+struct HSceneVU {
+  float view[16], proj[16];
+  float vp[4], amb[4], fog[4];
   HLight lights[8];
 };
 struct HFU { float tfactor[4], fogcolor[4], params[4]; uint32_t st[12][4]; };
@@ -647,13 +657,13 @@ struct MetalGfx : Gfx {
 
   // Last state issued on the current encoder (reset whenever a new encoder is started in pass()).
   struct EncCache {
-    bool valid = false, have_misc = false, have_vu = false, have_fu = false;
+    bool valid = false, have_misc = false, have_vu = false, have_svu = false, have_fu = false;
     id<MTLRenderPipelineState> pso = nil; uint64_t pso_key = 0;
     id<MTLDepthStencilState> dss = nil; std::array<uint32_t, 16> dss_key{};
     uint32_t stencil_ref = 0, cull = 0, fill = 0, bias[2] = {};
     MTLViewport vp{}; MTLScissorRect sc{};
-    HVU vu; HFU fu;
-    uint64_t vu_gen = 0, fu_gen = 0, rs_gen = 0, pso_fu_gen = 0, pso_rs_gen = 0, smp_ss_gen = 0; bool vu_xform = false, rs_xform = false; uint8_t fu_has_mask = 0, pso_has_mask = 0;
+    HDrawVU vu; HSceneVU svu; HFU fu;
+    uint64_t vu_gen = 0, svu_gen = 0, fu_gen = 0, rs_gen = 0, pso_fu_gen = 0, pso_rs_gen = 0, smp_ss_gen = 0; bool vu_xform = false, rs_xform = false; uint32_t svu_w = 0, svu_h = 0; uint8_t fu_has_mask = 0, pso_has_mask = 0;
     id<MTLBuffer> vbuf = nil; size_t voff = ~size_t(0);
     id<MTLTexture> tex[4] = {nil, nil, nil, nil};
     id<MTLSamplerState> smp[4] = {nil, nil, nil, nil}; uint32_t smp_key[4] = {};
@@ -1245,23 +1255,16 @@ struct MetalGfx : Gfx {
     return s;
   }
 
-  void fill_vu(const D3DState& st, const Layout& l, HVU& u) {
+  void fill_dvu(const D3DState& st, const Layout& l, HDrawVU& u) {
     if (l.transformed) {
-      u.vp[0] = w; u.vp[1] = h; u.vp[2] = 0; u.vp[3] = 0;
       u.flags[0] = 1;
       return;
     }
-    memcpy(u.world, st.world[0], 64); memcpy(u.view, st.view, 64); memcpy(u.proj, st.proj, 64);
+    memcpy(u.world, st.world[0], 64);
     for (int i = 0; i < 4; i++) memcpy(u.tex[i], st.tex[i], 64);
-    u.vp[0] = w; u.vp[1] = h; u.vp[2] = 0; u.vp[3] = 0;
     memcpy(u.mat_diff, st.material.diffuse, 16); memcpy(u.mat_amb, st.material.ambient, 16);
     memcpy(u.mat_spec, st.material.specular, 16); memcpy(u.mat_emis, st.material.emissive, 16);
     u.mat_misc[0] = st.material.power; u.mat_misc[1] = u.mat_misc[2] = u.mat_misc[3] = 0;
-    uint32_t amb = st.rs[139];
-    u.amb[0] = ((amb >> 16) & 255) / 255.f; u.amb[1] = ((amb >> 8) & 255) / 255.f; u.amb[2] = (amb & 255) / 255.f; u.amb[3] = (amb >> 24) / 255.f;
-    // fog: table mode wins over vertex mode
-    uint32_t fm = st.rs[28] ? (st.rs[35] ? st.rs[35] : st.rs[140]) : 0;
-    u.fog[0] = bits_f(st.rs[36]); u.fog[1] = bits_f(st.rs[37]); u.fog[2] = bits_f(st.rs[38]); u.fog[3] = float(fm);
     u.flags[0] = (st.rs[137] ? 2 : 0) | (st.rs[141] ? 4 : 0) | (st.rs[29] ? 8 : 0) | (st.rs[142] ? 32 : 0) |
                  (st.rs[145] & 3) << 8 | (st.rs[146] & 3) << 10 | (st.rs[147] & 3) << 12 | (st.rs[148] & 3) << 14;
     u.flags[1] = u.flags[2] = u.flags[3] = 0;
@@ -1272,6 +1275,16 @@ struct MetalGfx : Gfx {
       u.tc[s][2] = flags & 7;
       u.tc[s][3] = (flags & 256) ? 1 : 0;
     }
+  }
+
+  void fill_svu(const D3DState& st, HSceneVU& u) {
+    memcpy(u.view, st.view, 64); memcpy(u.proj, st.proj, 64);
+    u.vp[0] = w; u.vp[1] = h; u.vp[2] = 0; u.vp[3] = 0;
+    uint32_t amb = st.rs[139];
+    u.amb[0] = ((amb >> 16) & 255) / 255.f; u.amb[1] = ((amb >> 8) & 255) / 255.f; u.amb[2] = (amb & 255) / 255.f; u.amb[3] = (amb >> 24) / 255.f;
+    // fog: table mode wins over vertex mode
+    uint32_t fm = st.rs[28] ? (st.rs[35] ? st.rs[35] : st.rs[140]) : 0;
+    u.fog[0] = bits_f(st.rs[36]); u.fog[1] = bits_f(st.rs[37]); u.fog[2] = bits_f(st.rs[38]); u.fog[3] = float(fm);
     if (!st.rs[137]) return;   // lighting disabled: skip transforming all 8 lights + cosf()
     auto xform = [&](const float* p, float* o, float wv) {
       for (int j = 0; j < 3; j++) o[j] = p[0] * st.view[j] + p[1] * st.view[4 + j] + p[2] * st.view[8 + j] + wv * st.view[12 + j];
@@ -1954,9 +1967,17 @@ struct MetalGfx : Gfx {
         g_ffs_cnt[(C.pso_key >> 59) & 7]++;
         if (st.rs[27]) g_blend_cnt++;
       }
+      if (!C.have_svu || C.svu_gen != st.svu_gen || C.svu_w != w || C.svu_h != h) {
+        if (!l.transformed || !C.have_svu || C.svu_w != w || C.svu_h != h) {
+          fill_svu(st, C.svu);
+          C.have_svu = true;
+          C.svu_gen = st.svu_gen; C.svu_w = w; C.svu_h = h;
+          eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.svu, sizeof C.svu, 2);
+        }
+      }
       if (!C.have_vu || C.vu_gen != st.vu_gen || C.vu_xform != l.transformed) {
-        if (!C.have_vu || !l.transformed || !C.vu_xform || C.vu.vp[0] != w || C.vu.vp[1] != h) {
-          fill_vu(st, l, C.vu);
+        if (!C.have_vu || !l.transformed || !C.vu_xform) {
+          fill_dvu(st, l, C.vu);
           C.have_vu = true;
           eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.vu, sizeof C.vu, 1);
         }

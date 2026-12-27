@@ -347,6 +347,7 @@ static uint32_t ft_SetRenderState(Ctx* c, uint8_t* base) {
     if (s.rs[k] != v) {
       s.rs[k] = v;
       if (k == 28 || k == 29 || (k >= 35 && k <= 38) || k == 137 || (k >= 139 && k <= 142) || (k >= 145 && k <= 148)) s.vu_gen++;
+      if (k == 28 || (k >= 35 && k <= 38) || k == 137 || k == 139 || k == 140) s.svu_gen++;
       if (k == 15 || k == 24 || k == 25 || k == 28 || k == 29 || k == 34 || k == 35 || k == 60 || k == 140) s.fu_gen++;
       s.rs_gen++;
     }
@@ -395,6 +396,7 @@ static uint32_t ft_SetTransform(Ctx* c, uint8_t* base) {
     if (memcmp(m, src, 64) != 0) {
       memcpy(m, src, 64);
       if (t == 2 || t == 3 || t == 256 || (t >= 16 && t < 20)) d3d_state().vu_gen++;
+      if (t == 2 || t == 3) d3d_state().svu_gen++;
     }
   }
   return 0;
@@ -420,7 +422,7 @@ static uint32_t ft_SetLight(Ctx* c, uint8_t* base) {
   memcpy(&L.range, p + 76, 4); memcpy(&L.falloff, p + 80, 4); memcpy(&L.att0, p + 84, 4); memcpy(&L.att1, p + 88, 4);
   memcpy(&L.att2, p + 92, 4); memcpy(&L.theta, p + 96, 4); memcpy(&L.phi, p + 100, 4);
   L.valid = true; L.enabled = en;
-  s.vu_gen++;
+  s.svu_gen++;
   return 0;
 }
 static uint32_t ft_LightEnable(Ctx* c, uint8_t* base) {
@@ -428,7 +430,7 @@ static uint32_t ft_LightEnable(Ctx* c, uint8_t* base) {
   if (i < 8) {
     D3DState& s = d3d_state();
     bool en = d3d_ft_arg(c, base, 2) != 0;
-    if (s.lights[i].enabled != en) { s.lights[i].enabled = en; s.vu_gen++; }
+    if (s.lights[i].enabled != en) { s.lights[i].enabled = en; s.svu_gen++; }
   }
   return 0;
 }
@@ -860,6 +862,7 @@ DEV(SetTransform, 2) {
     if (memcmp(m, src, 64) != 0) {
       memcpy(m, src, 64);
       if (t == 2 || t == 3 || t == 256 || (t >= 16 && t < 20)) d3d_state().vu_gen++;
+      if (t == 2 || t == 3) d3d_state().svu_gen++;
     }
   }
   return 0;
@@ -874,6 +877,7 @@ DEV(MultiplyTransform, 2) {
   for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { r[i * 4 + j] = 0; for (int k = 0; k < 4; k++) r[i * 4 + j] += b[i * 4 + k] * m[k * 4 + j]; }
   memcpy(m, r, 64);
   if (t == 2 || t == 3 || t == 256 || (t >= 16 && t < 20)) d3d_state().vu_gen++;
+  if (t == 2 || t == 3) d3d_state().svu_gen++;
   return 0;
 });
 DEV(SetViewport, 1) {
@@ -911,7 +915,7 @@ DEV(SetLight, 2) {
   memcpy(&L.range, p + 76, 4); memcpy(&L.falloff, p + 80, 4); memcpy(&L.att0, p + 84, 4); memcpy(&L.att1, p + 88, 4);
   memcpy(&L.att2, p + 92, 4); memcpy(&L.theta, p + 96, 4); memcpy(&L.phi, p + 100, 4);
   L.valid = true; L.enabled = en;
-  s.vu_gen++;
+  s.svu_gen++;
   return 0;
 });
 DEV(LightEnable, 2) {
@@ -919,7 +923,7 @@ DEV(LightEnable, 2) {
   if (i < 8) {
     D3DState& s = d3d_state();
     bool en = rt.arg(2) != 0;
-    if (s.lights[i].enabled != en) { s.lights[i].enabled = en; s.vu_gen++; }
+    if (s.lights[i].enabled != en) { s.lights[i].enabled = en; s.svu_gen++; }
   }
   return 0;
 });
@@ -931,6 +935,7 @@ DEV(SetRenderState, 2) {
     if (s.rs[k] != v) {
       s.rs[k] = v;
       if (k == 28 || k == 29 || (k >= 35 && k <= 38) || k == 137 || (k >= 139 && k <= 142) || (k >= 145 && k <= 148)) s.vu_gen++;
+      if (k == 28 || (k >= 35 && k <= 38) || k == 137 || k == 139 || k == 140) s.svu_gen++;
       if (k == 15 || k == 24 || k == 25 || k == 28 || k == 29 || k == 34 || k == 35 || k == 60 || k == 140) s.fu_gen++;
       s.rs_gen++;
     }
@@ -949,6 +954,7 @@ uint32_t ft_SetSampFog(Ctx* c, uint8_t* base) {
     s.rs[35] = 0;
     s.rs[140] = 3;
     s.vu_gen++;
+    s.svu_gen++;
     s.fu_gen++;
     s.rs_gen++;
   }
@@ -964,6 +970,7 @@ API("saif", SetSampFog, -1) {
     s.rs[35] = 0;
     s.rs[140] = 3;
     s.vu_gen++;
+    s.svu_gen++;
     s.fu_gen++;
     s.rs_gen++;
   }
@@ -1173,7 +1180,7 @@ static void sb_copy(D3DState& dst, const D3DState& src, uint32_t type) {
     memcpy(dst.streams, src.streams, sizeof dst.streams); dst.index_buffer = src.index_buffer;
     memcpy(dst.viewport, src.viewport, sizeof dst.viewport); memcpy(dst.scissor, src.scissor, sizeof dst.scissor);
   }
-  dst.vu_gen++; dst.fu_gen++; dst.rs_gen++; dst.ss_gen++;
+  dst.vu_gen++; dst.svu_gen++; dst.fu_gen++; dst.rs_gen++; dst.ss_gen++;
 }
 #define DIFF_COPY(field) if (memcmp(&a.field, &b.field, sizeof a.field)) memcpy(&dst.field, &b.field, sizeof dst.field);
 static void sb_apply_diff(D3DState& dst, const D3DState& a, const D3DState& b) {   // a = before, b = after recording
@@ -1183,7 +1190,7 @@ static void sb_apply_diff(D3DState& dst, const D3DState& a, const D3DState& b) {
   for (int i = 0; i < 16; i++) if (a.textures[i] != b.textures[i]) dst.textures[i] = b.textures[i];
   DIFF_COPY(vs) DIFF_COPY(ps) DIFF_COPY(vdecl) DIFF_COPY(fvf) DIFF_COPY(index_buffer) DIFF_COPY(viewport) DIFF_COPY(scissor) DIFF_COPY(material)
   DIFF_COPY(world) DIFF_COPY(view) DIFF_COPY(proj) DIFF_COPY(tex) DIFF_COPY(streams) DIFF_COPY(lights) DIFF_COPY(vs_const) DIFF_COPY(ps_const)
-  dst.vu_gen++; dst.fu_gen++; dst.rs_gen++; dst.ss_gen++;
+  dst.vu_gen++; dst.svu_gen++; dst.fu_gen++; dst.rs_gen++; dst.ss_gen++;
 }
 DEV(CreateStateBlock, 2) {
   uint32_t id = new_obj(rt, D3DObj::StateBlock);

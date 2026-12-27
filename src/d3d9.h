@@ -69,7 +69,7 @@ struct D3DState {
   struct Light { uint32_t type; float diffuse[4], specular[4], ambient[4], position[3], direction[3], range, falloff, att0, att1, att2, theta, phi; bool enabled; bool valid; } lights[8] = {};
   uint32_t render_target = 0, depth_stencil = 0;
   float clip_planes[6][4] = {};
-  uint64_t vu_gen = 1, fu_gen = 1, rs_gen = 1, ss_gen = 1;   // bumped on mutations affecting fixed-function HVU / HFU / render state / samplers
+  uint64_t vu_gen = 1, svu_gen = 1, fu_gen = 1, rs_gen = 1, ss_gen = 1;   // bumped on mutations affecting fixed-function DrawVU / SceneVU / HFU / render state / samplers
 };
 
 struct DrawCall {

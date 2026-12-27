@@ -570,6 +570,18 @@ void samp_tick(Runtime& rt) {
         hput({0x8b, 0x0d}); himm(0x3026eb94);     // mov ecx, [pNetGame]
         hput({0x85, 0xc9});                       // test ecx, ecx
         hput({0x74}); size_t hjz = hn; hput({0}); // jz .done
+        // Send a real ID_DISCONNECTION_NOTIFICATION (Disconnect(500, 0) like QuitGame) BEFORE Packet_ConnectionLost,
+        // because Packet_ConnectionLost calls Disconnect(0, 0) which never sends it — causing RP servers to hold
+        // the nickname slot for 10-15s and reject reconnect with "Unacceptable NickName".
+        hput({0x8b, 0x09});                       // mov ecx, [ecx] (m_pRakClient)
+        hput({0x85, 0xc9});                       // test ecx, ecx
+        hput({0x74, 0x0c});                       // jz .after_disc
+        hput({0x8b, 0x01});                       // mov eax, [ecx] (vtable)
+        hput({0x6a, 0x00});                       // push 0 (orderingChannel)
+        hput({0x68}); himm(500);                  // push 500 (blockDuration ms)
+        hput({0xff, 0x50, 0x08});                 // call [eax + 8] (Disconnect)
+        // .after_disc:
+        hput({0x8b, 0x0d}); himm(0x3026eb94);     // mov ecx, [pNetGame]
         hput({0x6a, 0x00});                       // push 0 (dummy Packet*)
         hput({0xb8}); himm(0x3000acf0);           // mov eax, CNetGame::Packet_ConnectionLost
         hput({0xff, 0xd0});                       // call eax (ret 4)

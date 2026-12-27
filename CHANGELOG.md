@@ -1,0 +1,72 @@
+# Changelog — Saif Fork vs Upstream `saif-runtime` `v3.0.5`
+
+Base upstream commit: `cae7049` (`saif-runtime` v3.0.5).  
+All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with clean `gta_sa.exe` 1.0 US + SA-MP `0.3.7-R5`, clean-room GPL-2.0.
+
+## Highlights (Verified Measurements)
+
+| Scenario (Apple M1, 8 GB) | Measured FPS | CPU / frame | GPU / frame |
+|---|---:|---:|---:|
+| Free driving / highway | **144–155** | 3.4–5.2 ms | 4.7–7.4 ms |
+| Interiors | **~147** | 6.8 ms | 7.4 ms |
+| Live SA-MP server (`GTA_DRAW_DIST=1.8`) | **102–133** | 5.6–8.2 ms | 5.0–6.1 ms |
+| Clean City Hall baseline (local test range) | **115–118** | 6.5–7.6 ms | 5.2–6.2 ms |
+| 40 vehicles @ LS Airport | **107–120** | 7.1–7.6 ms | 4.7–6.7 ms |
+| Heavy crowd `/stress 2` (60 animated actors + 25 cars) | **53–72** | 12.4–17.7 ms | 5.2–9.3 ms |
+
+---
+
+## Performance — Metal Renderer (`src/gfx_metal.mm`)
+- **Direct Metal encoder IMP caching (`EncImps`)** — caches `class_getMethodImplementation` pointers for `setRenderPipelineState:`, `setVertexBytes:`, `setVertexBufferOffset:`, `setVertexBuffer:`, `setFragmentBytes:`, `setFragmentTexture:`, `setFragmentSamplerState:`, `drawIndexedPrimitives:`, and `drawPrimitives:`, removing `objc_msgSend` lookup overhead across ~1.5–2.5M calls per 5s.
+- **Cached ring-buffer pointers (`pool_ptr[3]`)** — eliminates `objc_msgSend(contents)` inside `ring_alloc_fast`, `ring_alloc`, and `upload`.
+- **Disabled texture-stage early-out (`nstages`)** — skips stages 1–3 on fixed-function draws where `D3DTOP_DISABLE` is active (most SA-MP draws).
+- **Specialized fixed-function shaders** — `ffs_no_alpha_test` (enables Early-Z), `ffs_1s_at`, `ffs_1s_opaque`, `ffs_1s_mod_at`, `ffs_1s_mod_opaque`, `ffs_2s_at`, `ffs_2s_opaque`, and `fvs_1s`/`fvs_2s`.
+- **State-generation caching (`rs_gen`, `ss_gen`, `pso_gen`, `vu_gen`, `fu_gen`)** — skips redundant `HVU`/`HFU` rebuilds, sampler lookups, pipeline lookups, and render-state re-application.
+- **Zero-ARC hot draw path** — `__unsafe_unretained` encoder/buffers/textures, `get_texture_raw`, `pass_raw`, `ring_alloc_fast`, and per-frame autorelease pool.
+- **ARM64 NEON `convert_vertices`** — branchless `vst1q_u32` fast paths for common interleaved layouts (pos, pos+col, pos+col+uv0, pos+nrm+col+uv0, pos+nrm+col+uv0+uv1).
+- **Removed redundant `color -> front` blit** in `MetalGfx::present`.
+- **Sub-rect reused readback** for surface copies.
+- **Flat `vcache`/`icache` and texture lookup tables**, non-atomic render counters.
+
+## Performance — JIT, Intrinsics & OS (`src/jit.cpp`, `src/patches.cpp`, `src/win32_kernel.cpp`, `src/vfs.cpp`)
+- **Native ARM64 `PUSHAD`/`POPAD` (`0x60`/`0x61`)** in `src/jit.cpp` — eliminates the majority of Unicorn fallbacks inside SA-MP hooks.
+- **SA-MP `0.3.7-R5` 100 FPS cap unlocked** (`0x300a1d89`: `7d -> eb`) and `gta_sa.exe` 2 ms floor cleared (`0x53e94c -> 0`) when the in-game Frame Limiter is OFF (`GTA_LOCK_FPS=1` restores the cap).
+- **Native ARM64/NEON hot-function intrinsics** (`GTA_NO_INTRINSICS=1` disables for A/B):
+  - `RwMatrixMultiply` (`0x8572a0`, fast scalar — verified faster than NEON store-forwarding stall on M1)
+  - `CMatrixMulVec` (`0x59c890`)
+  - `CMatrixInvert` (`0x59b920`)
+  - `Multiply3x3` (`0x59c810`), `CVectorNormalise` (`0x59c910`), `QuatAngleInvSin` (`0x4d00e0`)
+  - `EntityTransformFromObjSpace` (`0x5334f0`), `SimpleTransformMulVec` (`0x54ece0`)
+  - `EdgeToggle3` (`0x70fee9`, NEON silhouette edge toggling)
+  - `SetSampFog` (`0x300c3d41`, collapses 3 D3D9 calls into 1)
+  - `SampObjFindByGtaPtr` (`0x300129d0`, O(1) 64-slot direct-mapped cache)
+  - `GangZoneCull` (`0x300a1440`, conservative radar bounds pre-check)
+- **GTA audio thread `Sleep(1)` (`0x4eeeb1`)** — stops busy-spinning ~2.5M `Sleep`/`QPC` calls per second.
+- **Disabled leftover Rockstar `CDebugTimer` QPC calls** (`0x53d050`/`0x53d070`).
+- **VFS caching** — caches read lookups and read-only `AUDIO/STREAMS` file descriptor to eliminate per-frame open/close.
+
+## SA-MP Stability, Correctness & Crash Fixes (`src/samp.cpp`, `src/d3dx9.cpp`, `src/gfx_metal.mm`)
+- **TAB scoreboard & 2D state cache fix (`src/d3dx9.cpp`)** — `setup_2d` and `~StateGuard()` now bump `rs_gen`/`vu_gen`/`fu_gen`/`ss_gen` so `ID3DXFont::DrawTextA/W` and `ID3DXSprite::Draw` no longer leave the Metal encoder cache stale.
+- **`CEventPool` expanded `200 -> 4000` (`0x551176`)** + NULL guards in `CEvent::Clone` (`0x4b5d72 -> 0x4b5d96`), tail copy helper (`0x420ed8`), and `CEventGroup::Add` (`0x4ab55e`) — prevents `SIGBUS` crashes during heavy crowds and chained vehicle explosions.
+- **NULL `m_pIntelligence` guard (`0x4e7529`)** — prevents crashes when remote/dummy peds enter `CAEPedAudioEntity` without AI state.
+- **Dynamic/breakable object collision restored** (`0x53c054 -> 0x616190` `CPopulation::ManageAllPopulation`, `CPedPool` loop skipped at `0x6162a9`).
+- **`D3DXLoadSurfaceFromSurface`** — Metal texture readback support for `SetObjectMaterialText` and custom vehicle plates.
+- **`D3DSAMP_BORDERCOLOR` support** in Metal sampler creation (`src/gfx_metal.mm`).
+- **Singleplayer noise muted in SA-MP** — `CPed::Say` (`0x5effe0`), `CAEPedSpeechAudioEntity::AddSayEvent` (`0x4e6550`), and `CWanted::RegisterCrime` (`0x562120`) disabled while preserving server-driven `PlayCrimeReport` (`0x4e7427`).
+- **`/reconnect` client command (`0.3.7-R5`)** — registered via `CCmdWindow::AddCmdProc` (`0x30069770`); sends a clean `m_pRakClient->Disconnect(500, 0)` before `Packet_ConnectionLost` and resets `m_dwLastConnectAttempt` (`+0x3d1`) for a proper 3-second wait to avoid `Unacceptable NickName` rejections.
+- **`GetTimeZoneInformation` fix** in `src/win32_kernel.cpp`.
+- **Safe default draw distance (`GTA_DRAW_DIST=1.8`)** — matches vanilla slider maximum; avoids the 22–45 ms GPU spikes and semaphore stalls seen at `2.5`. `GTA_FARCLIP` override is disabled by default (`0`) to avoid skyscraper Z-fighting.
+
+## UX, Input, HUD & Telemetry (`src/platform_sdl.mm`, `src/log.cpp`)
+- **Auto-switch to English keyboard layout on game launch** (`TISCopyCurrentASCIICapableKeyboardInputSource` + `TISSelectInputSource`) so server passwords are typed in EN automatically.
+- **Layout-independent `T` chat key** (`EN`/`RU`/`UK`) — opens SA-MP chat without interfering when chat/dialog/scoreboard/menu is open.
+- **Restyled bottom-right FPS/status pill** — language first (`EN` cyan / `RU` amber), colour-coded FPS (`>=90` green, `60–89` yellow, `<60` red), frame time, GPU time, and live player coordinates, wrapped in a dark translucent pill with hairline border, auto-sized width, and exact vertical centering.
+- **Splash screen polish** — FPS pill stays hidden during splash until the first live game frame; splash covers SA-MP's pre-connect white screen with a smooth progress bar.
+- **Auto-fullscreen in SA-MP mode** with black window background.
+- **Persistent session telemetry logs** (`~/Library/Application Support/saif/logs/sessions/*.log`) reporting `fps`, `p50/p95/p99`, `cpu`, `gpu`, `nd`/`sem` waits, `draws`, `skipped`, `blend`, and `ffs` variant counts every 5 seconds.
+
+## Known Limitations / Planned Next
+- Current SA-MP client hooks use `0.3.7-R5` addresses (signature scanning for `R1/R2/R3/0.3.DL` is planned).
+- Mod compatibility regression test pending for **CLEO 5.4.0 + SAMPFUNCS 5.7.1**, followed by **MoonLoader** support.
+- `SAIF_GIT_HASH` in `CMakeLists.txt` is currently captured at configure time.
+- Memory footprint audit (~1.4 GB on 8 GB M1 in long live sessions) is planned.

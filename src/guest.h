@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ctx.h"
@@ -78,6 +79,8 @@ struct Thread {
 
 struct Runtime;
 class Jit;
+using FastThunkFn = uint32_t (*)(Ctx*, uint8_t* guest_base);
+struct FastThunk { FastThunkFn fn = nullptr; uint32_t pop = 0; };
 struct ApiDef {
   std::string name;
   int nargs = 0;                              // >=0 stdcall (callee pops), <0 cdecl
@@ -94,6 +97,8 @@ struct Runtime {
   Vfs vfs;
   std::map<uint32_t, ApiDef> thunks;
   std::vector<ApiDef*> thunk_fast_;   // thunk index ((addr - kThunkBase) / 16) -> its ApiDef (map nodes are stable); filled lazily by on_thunk
+  std::unordered_map<uint32_t, FastThunk> fast_thunks;   // direct JIT->C++ leaf thunks (skip Jit::run/on_thunk completely)
+  void register_fast_thunk(uint32_t addr, FastThunkFn fn, uint32_t pop_bytes) { fast_thunks[addr] = FastThunk{fn, pop_bytes}; }
   std::vector<std::unique_ptr<Thread>> threads;
   Thread* cur = nullptr;
   bool exiting = false;

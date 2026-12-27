@@ -54,6 +54,181 @@ API("saif", EdgeToggle, -1) {
   return n;
 });
 
+// ---- Direct fast-thunk leaf functions (invoked straight from JIT via blr, zero on_thunk/Jit::run overhead) ----
+static inline uint32_t ft_arg(const Ctx* c, const uint8_t* base, int n) {
+  uint32_t v; memcpy(&v, base + uint32_t(c->r[4] + 4 + 4 * n), 4); return v;
+}
+static uint32_t ft_RwMatrixMultiply(Ctx* c, uint8_t* base) {
+  uint32_t dp = ft_arg(c, base, 0), ap = ft_arg(c, base, 1), bp = ft_arg(c, base, 2);
+  if (dp < 0x10000 || ap < 0x10000 || bp < 0x10000) return c->r[0];
+  const float* a = reinterpret_cast<const float*>(base + ap);
+  const float* b = reinterpret_cast<const float*>(base + bp);
+  float* d = reinterpret_cast<float*>(base + dp);
+  float b00 = b[0], b01 = b[1], b02 = b[2];
+  float b10 = b[4], b11 = b[5], b12 = b[6];
+  float b20 = b[8], b21 = b[9], b22 = b[10];
+  float b30 = b[12], b31 = b[13], b32 = b[14];
+  float out[12];
+  for (int r = 0; r < 3; r++) {
+    float x = a[r * 4 + 0], y = a[r * 4 + 1], z = a[r * 4 + 2];
+    out[r * 3 + 0] = x * b00 + y * b10 + z * b20;
+    out[r * 3 + 1] = x * b01 + y * b11 + z * b21;
+    out[r * 3 + 2] = x * b02 + y * b12 + z * b22;
+  }
+  {
+    float x = a[12], y = a[13], z = a[14];
+    out[9]  = x * b00 + y * b10 + z * b20 + b30;
+    out[10] = x * b01 + y * b11 + z * b21 + b31;
+    out[11] = x * b02 + y * b12 + z * b22 + b32;
+  }
+  d[0] = out[0];  d[1] = out[1];  d[2] = out[2];
+  d[4] = out[3];  d[5] = out[4];  d[6] = out[5];
+  d[8] = out[6];  d[9] = out[7];  d[10] = out[8];
+  d[12] = out[9]; d[13] = out[10]; d[14] = out[11];
+  return c->r[0];
+}
+static uint32_t ft_CMatrixMulVec(Ctx* c, uint8_t* base) {
+  uint32_t out_p = ft_arg(c, base, 0), mp = ft_arg(c, base, 1), vp = ft_arg(c, base, 2);
+  if (out_p < 0x10000 || mp < 0x10000 || vp < 0x10000) return out_p;
+  const float* m = reinterpret_cast<const float*>(base + mp);
+  const float* v = reinterpret_cast<const float*>(base + vp);
+  float* out = reinterpret_cast<float*>(base + out_p);
+  float vx = v[0], vy = v[1], vz = v[2];
+  float ox = (m[8]  * vz + m[4] * vy) + m[0] * vx + m[12];
+  float oy = (m[9]  * vz + m[5] * vy) + m[1] * vx + m[13];
+  float oz = (m[10] * vz + m[6] * vy) + m[2] * vx + m[14];
+  out[0] = ox; out[1] = oy; out[2] = oz;
+  return out_p;
+}
+static uint32_t ft_CMatrixInvert(Ctx* c, uint8_t* base) {
+  uint32_t inp = ft_arg(c, base, 0), outp = ft_arg(c, base, 1);
+  if (inp < 0x10000 || outp < 0x10000) return outp;
+  const float* in = reinterpret_cast<const float*>(base + inp);
+  float* out = reinterpret_cast<float*>(base + outp);
+  float m00 = in[0], m01 = in[1], m02 = in[2];
+  float m10 = in[4], m11 = in[5], m12 = in[6];
+  float m20 = in[8], m21 = in[9], m22 = in[10];
+  float px = in[12], py = in[13], pz = in[14];
+  out[0] = m00; out[1] = m10; out[2] = m20;
+  out[4] = m01; out[5] = m11; out[6] = m21;
+  out[8] = m02; out[9] = m12; out[10] = m22;
+  out[12] = -((px * m00 + py * m01) + pz * m02);
+  out[13] = -((px * m10 + py * m11) + pz * m12);
+  out[14] = -((px * m20 + py * m21) + pz * m22);
+  return outp;
+}
+static uint32_t ft_SimpleTransformMulVec(Ctx* c, uint8_t* base) {
+  uint32_t out_p = ft_arg(c, base, 0), pl_p = ft_arg(c, base, 1), vp = ft_arg(c, base, 2);
+  if (out_p < 0x10000 || pl_p < 0x10000 || vp < 0x10000) return out_p;
+  const float* pl = reinterpret_cast<const float*>(base + pl_p);
+  const float* v = reinterpret_cast<const float*>(base + vp);
+  float* out = reinterpret_cast<float*>(base + out_p);
+  float vx = v[0], vy = v[1], vz = v[2];
+  float cs = cosf(pl[3]), sn = sinf(pl[3]);
+  out[0] = (cs * vx - sn * vy) + pl[0];
+  out[1] = (cs * vy + sn * vx) + pl[1];
+  out[2] = vz + pl[2];
+  return out_p;
+}
+static uint32_t ft_EntityTransformFromObjSpace(Ctx* c, uint8_t* base) {
+  uint32_t ent = c->r[1];   // ECX
+  uint32_t out_p = ft_arg(c, base, 0), off_p = ft_arg(c, base, 1);
+  if (ent < 0x10000 || out_p < 0x10000 || off_p < 0x10000) return out_p;
+  const float* v = reinterpret_cast<const float*>(base + off_p);
+  float* out = reinterpret_cast<float*>(base + out_p);
+  float vx = v[0], vy = v[1], vz = v[2];
+  uint32_t mp; memcpy(&mp, base + ent + 0x14, 4);
+  if (mp > 0x10000) {
+    const float* m = reinterpret_cast<const float*>(base + mp);
+    out[0] = (m[8]  * vz + m[4] * vy) + m[0] * vx + m[12];
+    out[1] = (m[9]  * vz + m[5] * vy) + m[1] * vx + m[13];
+    out[2] = (m[10] * vz + m[6] * vy) + m[2] * vx + m[14];
+  } else {
+    const float* pl = reinterpret_cast<const float*>(base + ent + 4);
+    float cs = cosf(pl[3]), sn = sinf(pl[3]);
+    out[0] = (cs * vx - sn * vy) + pl[0];
+    out[1] = (cs * vy + sn * vx) + pl[1];
+    out[2] = vz + pl[2];
+  }
+  return out_p;
+}
+static uint32_t ft_QuatAngleInvSin(Ctx* c, uint8_t* base) {
+  uint32_t q1p = ft_arg(c, base, 0), q2p = ft_arg(c, base, 1), tp = ft_arg(c, base, 2), sp = ft_arg(c, base, 3);
+  if (q1p < 0x10000 || q2p < 0x10000 || tp < 0x10000 || sp < 0x10000) return 0;
+  const float* q1 = reinterpret_cast<const float*>(base + q1p);
+  const float* q2 = reinterpret_cast<const float*>(base + q2p);
+  float dot = ((q1[3] * q2[3] + q1[2] * q2[2]) + q1[1] * q2[1]) + q1[0] * q2[0];
+  if (dot >= 1.0f) dot = 1.0f;
+  float theta = acosf(dot);
+  memcpy(base + tp, &theta, 4);
+  float s = sinf(theta);
+  float inv = (s == 0.0f) ? 0.0f : (1.0f / s);
+  memcpy(base + sp, &inv, 4);
+  return 0;
+}
+static uint32_t ft_CVectorNormalise(Ctx* c, uint8_t* base) {
+  uint32_t vp = c->r[1];   // ECX
+  if (vp < 0x10000) return 0;
+  float* v = reinterpret_cast<float*>(base + vp);
+  float x = v[0], y = v[1], z = v[2];
+  float len_sq = x * x + y * y + z * z;
+  if (!(len_sq > 0.0f)) { v[0] = 1.0f; return 0; }
+  float inv = 1.0f / sqrtf(len_sq);
+  v[0] = x * inv; v[1] = y * inv; v[2] = z * inv;
+  return 0;
+}
+static uint32_t ft_Multiply3x3VecMat(Ctx* c, uint8_t* base) {
+  uint32_t out_p = ft_arg(c, base, 0), vp = ft_arg(c, base, 1), mp = ft_arg(c, base, 2);
+  if (out_p < 0x10000 || vp < 0x10000 || mp < 0x10000) return out_p;
+  const float* v = reinterpret_cast<const float*>(base + vp);
+  const float* m = reinterpret_cast<const float*>(base + mp);
+  float* out = reinterpret_cast<float*>(base + out_p);
+  float vx = v[0], vy = v[1], vz = v[2];
+  float ox = (m[1] * vy + m[2] * vz) + m[0] * vx;
+  float oy = (m[5] * vy + m[4] * vx) + m[6] * vz;
+  float oz = (m[9] * vy + m[8] * vx) + m[10] * vz;
+  out[0] = ox; out[1] = oy; out[2] = oz;
+  return out_p;
+}
+static uint32_t ft_EdgeToggle3(Ctx* c, uint8_t* base) {
+  uint32_t orig_esp = c->r[4] + 4;
+  uint32_t arr; memcpy(&arr, base + orig_esp + 0x54, 4);
+  if (arr < 0x10000) return 0;
+  c->r[5] = arr;   // EBP = arr
+  uint16_t* cnt = reinterpret_cast<uint16_t*>(base + orig_esp + 0x50);
+  uint32_t* p = reinterpret_cast<uint32_t*>(base + arr);
+  uint16_t v0, v1, v2;
+  memcpy(&v0, base + orig_esp + 0x18, 2);
+  memcpy(&v1, base + orig_esp + 0x14, 2);
+  memcpy(&v2, base + orig_esp + 0x20, 2);
+  uint32_t n = *cnt;
+  auto toggle_one = [&](uint16_t a, uint16_t b) {
+    uint32_t k1 = uint32_t(a) | (uint32_t(b) << 16);
+    uint32_t k2 = uint32_t(b) | (uint32_t(a) << 16);
+    uint32_t i = 0;
+    uint32x4_t vk1 = vdupq_n_u32(k1), vk2 = vdupq_n_u32(k2);
+    for (; i + 4 <= n; i += 4) {
+      uint32x4_t v = vld1q_u32(p + i);
+      uint32x4_t m = vorrq_u32(vceqq_u32(v, vk1), vceqq_u32(v, vk2));
+      if (vmaxvq_u32(m)) {
+        for (uint32_t j = 0; j < 4; j++) {
+          uint32_t idx = i + j;
+          if (p[idx] == k1 || p[idx] == k2) { if (n > 1) p[idx] = p[n - 1]; n--; return; }
+        }
+      }
+    }
+    for (; i < n; i++) {
+      if (p[i] == k1 || p[i] == k2) { if (n > 1) p[i] = p[n - 1]; n--; return; }
+    }
+    p[n++] = k1;
+  };
+  toggle_one(v0, v2);
+  toggle_one(v2, v1);
+  toggle_one(v1, v0);
+  *cnt = uint16_t(n);
+  return 0;
+}
+
 // Native RenderWare x87 RwMatrixMultiply (gta_sa.exe 0x8572a0, cdecl dst, a, b; preserves eax/ecx/edx/ebx/esi/edi/ebp).
 // Writes the 3x4 float payload (right, up, at, pos) leaving flags/padding untouched and matching original row order.
 API("saif", RwMatrixMultiply, -3) {
@@ -339,6 +514,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x8572a0);
     if (!memcmp(m, mat_fn, sizeof mat_fn)) {
       uint32_t t = rt.make_thunk("saif", "RwMatrixMultiply");
+      rt.register_fast_thunk(t, ft_RwMatrixMultiply, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x8572a0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] RwMatrixMultiply intrinsic: bytes differ, not applied\n");
   }
@@ -347,6 +523,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x70fee9);
     if (!memcmp(m, et3_orig, sizeof et3_orig)) {
       uint32_t t = rt.make_thunk("saif", "EdgeToggle3");
+      rt.register_fast_thunk(t, ft_EdgeToggle3, 0);
       m[0] = 0xe8; uint32_t rel = t - (0x70fee9 + 5); memcpy(m + 1, &rel, 4);
       static const uint8_t tail[11] = {0x8b, 0x46, 0x0c, 0x8b, 0x56, 0x08, 0x8d, 0x48, 0x03, 0xeb, 0x3a};
       memcpy(m + 5, tail, sizeof tail);
@@ -357,6 +534,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x54ece0);
     if (!memcmp(m, st_fn, sizeof st_fn)) {
       uint32_t t = rt.make_thunk("saif", "SimpleTransformMulVec");
+      rt.register_fast_thunk(t, ft_SimpleTransformMulVec, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x54ece0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] SimpleTransformMulVec intrinsic: bytes differ, not applied\n");
   }
@@ -365,6 +543,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x5334f0);
     if (!memcmp(m, et_fn, sizeof et_fn)) {
       uint32_t t = rt.make_thunk("saif", "EntityTransformFromObjSpace");
+      rt.register_fast_thunk(t, ft_EntityTransformFromObjSpace, 8);
       m[0] = 0xe9; uint32_t rel = t - (0x5334f0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] EntityTransformFromObjSpace intrinsic: bytes differ, not applied\n");
   }
@@ -373,6 +552,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x4d00e0);
     if (!memcmp(m, qsin_fn, sizeof qsin_fn)) {
       uint32_t t = rt.make_thunk("saif", "QuatAngleInvSin");
+      rt.register_fast_thunk(t, ft_QuatAngleInvSin, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x4d00e0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] QuatAngleInvSin intrinsic: bytes differ, not applied\n");
   }
@@ -381,6 +561,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x59c910);
     if (!memcmp(m, norm_fn, sizeof norm_fn)) {
       uint32_t t = rt.make_thunk("saif", "CVectorNormalise");
+      rt.register_fast_thunk(t, ft_CVectorNormalise, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x59c910 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] CVectorNormalise intrinsic: bytes differ, not applied\n");
   }
@@ -389,6 +570,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x59c810);
     if (!memcmp(m, mul33_fn, sizeof mul33_fn)) {
       uint32_t t = rt.make_thunk("saif", "Multiply3x3VecMat");
+      rt.register_fast_thunk(t, ft_Multiply3x3VecMat, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x59c810 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] Multiply3x3VecMat intrinsic: bytes differ, not applied\n");
   }
@@ -397,6 +579,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x59b920);
     if (!memcmp(m, inv_fn, sizeof inv_fn)) {
       uint32_t t = rt.make_thunk("saif", "CMatrixInvert");
+      rt.register_fast_thunk(t, ft_CMatrixInvert, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x59b920 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] CMatrixInvert intrinsic: bytes differ, not applied\n");
   }
@@ -405,6 +588,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x59c890);
     if (!memcmp(m, matvec_fn, sizeof matvec_fn)) {
       uint32_t t = rt.make_thunk("saif", "CMatrixMulVec");
+      rt.register_fast_thunk(t, ft_CMatrixMulVec, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x59c890 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] CMatrixMulVec intrinsic: bytes differ, not applied\n");
   }

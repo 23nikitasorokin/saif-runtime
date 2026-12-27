@@ -617,7 +617,7 @@ struct MetalGfx : Gfx {
     MTLViewport vp{}; MTLScissorRect sc{};
     HVU vu; HFU fu;
     uint64_t vu_gen = 0, fu_gen = 0, rs_gen = 0, pso_fu_gen = 0, pso_rs_gen = 0, smp_ss_gen = 0; bool vu_xform = false, rs_xform = false; uint8_t fu_has_mask = 0, pso_has_mask = 0;
-    id<MTLBuffer> vbuf = nil;
+    id<MTLBuffer> vbuf = nil; size_t voff = ~size_t(0);
     id<MTLTexture> tex[4] = {nil, nil, nil, nil};
     id<MTLSamplerState> smp[4] = {nil, nil, nil, nil}; uint32_t smp_key[4] = {};
   } ec;
@@ -1629,7 +1629,22 @@ struct MetalGfx : Gfx {
     if (dbg_draws) { dbg_cnt[tgt_key(st.render_target)]++; if (frames % 120 == 1 && tgt_key(st.render_target) == 0) fprintf(stderr, "[draw] prim=%u n=%u fvf=%x vdecl=%u tex0=%u ab=%u src=%u dst=%u zen=%u vp=%g,%g,%g,%g tss0=%u,%u,%u,%u\n", dc.prim_type, dc.prim_count, st.fvf, st.vdecl, st.textures[0], st.rs[27], st.rs[19], st.rs[20], st.rs[7], st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3], st.tss[0][1], st.tss[0][2], st.tss[0][3], st.tss[0][4]); }
     set_target(st.render_target);
     if (st.vs) { draw_vs(rt, st, dc); return; }
-    Layout l = st.vdecl ? layout_from_decl(d3d_obj(st.vdecl)) : layout_from_fvf(st.fvf);
+    static uint32_t last_vdecl = ~0u, last_fvf = ~0u, last_used = 0;
+    static uint64_t last_lhash = 0;
+    static Layout last_layout{};
+    if (st.vdecl != last_vdecl || st.fvf != last_fvf) {
+      last_layout = st.vdecl ? layout_from_decl(d3d_obj(st.vdecl)) : layout_from_fvf(st.fvf);
+      last_vdecl = st.vdecl; last_fvf = st.fvf;
+      uint32_t u = 0;
+      if (last_layout.ok) {
+        for (const Elem* e : {&last_layout.pos, &last_layout.nrm, &last_layout.col, &last_layout.spec,
+                              &last_layout.uv[0], &last_layout.uv[1], &last_layout.uv[2], &last_layout.uv[3]})
+          if (e->type != 255) u |= 1u << e->stream;
+        last_lhash = layout_hash(last_layout);
+      }
+      last_used = u;
+    }
+    const Layout& l = last_layout;
     if (!l.ok) {
       skipped_other++;
       if (why[0]++ < 6) {
@@ -1642,10 +1657,9 @@ struct MetalGfx : Gfx {
     if (static const bool sl = getenv("GTA_SHADER_LOG") != nullptr; sl && (st.vs || st.ps)) { static std::map<std::pair<uint32_t,uint32_t>, uint64_t> combo; if (combo[{st.vs, st.ps}]++ == 0) fprintf(stderr, "[shader] first draw vs=%u ps=%u target=%u fvf=0x%x vdecl=%u\n", st.vs, st.ps, tgt_key(st.render_target), st.fvf, st.vdecl); }
     // vertex sources: one per stream used by the layout (UP draws only have stream 0)
     const uint8_t* vsrc[16] = {}; uint32_t vstr[16] = {}, vcnt[16] = {};
-    uint32_t used = 0;
-    for (const Elem* e : {&l.pos, &l.nrm, &l.col, &l.spec, &l.uv[0], &l.uv[1], &l.uv[2], &l.uv[3]}) if (e->type != 255) used |= 1u << e->stream;
-    for (uint32_t s = 0; s < 16; s++) {
-      if (!(used & (1u << s))) continue;
+    const uint32_t used = last_used;
+    for (uint32_t um = used; um; um &= um - 1) {
+      uint32_t s = __builtin_ctz(um);
       if (dc.up_vertices) { vsrc[s] = dc.up_vertices; vstr[s] = dc.up_stride; vcnt[s] = dc.up_vertex_bytes / (dc.up_stride ? dc.up_stride : 1); }
       else {
         auto& sb = st.streams[s];
@@ -1680,13 +1694,14 @@ struct MetalGfx : Gfx {
     bool stat = !dc.up_vertices && !fan && dc.base_vertex >= 0;
     if (!stat) sf[0]++;
     if (stat) {
-      for (uint32_t s = 0; s < 16 && stat; s++) if (used & (1u << s)) { D3DObj& vb = d3d_obj(st.streams[s].vb); if (vb.dyn_locks || vb.churn >= 8) { stat = false; sf[1]++; } }
+      for (uint32_t um = used; um && stat; um &= um - 1) { uint32_t s = __builtin_ctz(um); D3DObj& vb = d3d_obj(st.streams[s].vb); if (vb.dyn_locks || vb.churn >= 8) { stat = false; sf[1]++; } }
       if (ib && (ib->dyn_locks || ib->churn >= 8)) { stat = false; sf[2]++; }
     }
     if (stat) {
-      uint64_t key = layout_hash(l);
+      uint64_t key = last_lhash;
       uint32_t nv = 0, vbs[4] = {}, soff[4] = {}, sstr[4] = {}, count = ~0u;
-      for (uint32_t s = 0; s < 16; s++) if (used & (1u << s)) {
+      for (uint32_t um = used; um; um &= um - 1) {
+        uint32_t s = __builtin_ctz(um);
         if (nv >= 4) { stat = false; sf[3]++; break; }
         soff[nv] = st.streams[s].offset; sstr[nv] = st.streams[s].stride; vbs[nv++] = st.streams[s].vb;
         key = (key ^ (st.streams[s].vb | uint64_t(s) << 24)) * 1099511628211ull; key = (key ^ (st.streams[s].offset | uint64_t(st.streams[s].stride) << 32)) * 1099511628211ull;
@@ -1869,8 +1884,8 @@ struct MetalGfx : Gfx {
         }
         C.vu_gen = st.vu_gen; C.vu_xform = l.transformed;
       }
-      if (vbuf == C.vbuf) eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), voff, 0);
-      else { C.vbuf = vbuf; eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), vbuf, voff, 0); }
+      if (vbuf == C.vbuf) { if (voff != C.voff) { C.voff = voff; eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), voff, 0); } }
+      else { C.vbuf = vbuf; C.voff = voff; eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), vbuf, voff, 0); }
       if (st.ps) { bind_ps(rt, e, st, get_prog(st.ps), false); C.have_fu = false; }
       else {
         if (!C.have_fu || C.fu_gen != st.fu_gen || C.fu_has_mask != has_mask) {

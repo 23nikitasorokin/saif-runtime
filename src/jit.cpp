@@ -6,9 +6,16 @@
 #include <cmath>
 
 #include <capstone/capstone.h>
+#include <cxxabi.h>
+#include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
+#include <mach/arm/thread_status.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
+#include <atomic>
+#include <thread>
 
 #include <algorithm>
 #include <cmath>
@@ -2189,6 +2196,109 @@ void Jit::run(Thread& t, uint32_t stop_eip) {
     if (now - last > 8000) {
       last = now;
       if (FILE* f = fopen("/tmp/jitmap.txt", "w")) { for (Block* b : all_blocks_) fprintf(f, "%llx %x %x %u\n", (unsigned long long)(uintptr_t)b->code, b->eip, b->end, b->ninsn); fclose(f); }
+    }
+  }
+  // Non-intrusive PC sampler (GTA_JIT_PROF=1): keeps fast_thunks enabled, records raw ARM64 PC of the main thread
+  // at 2 kHz in a lock-free buffer during steady-state window [12s..34s], then symbolizes once on the main thread.
+  static const bool prof_on = getenv("GTA_JIT_PROF") != nullptr;
+  if (prof_on) {
+    static bool started = false, dumped = false;
+    static uint64_t t0 = 0, prof_start = 12000, prof_end = 34000;
+    static std::atomic<bool> stop_flag{false};
+    static std::vector<uint64_t> pcs;
+    static std::thread sampler;
+    static mach_port_t target_thr = MACH_PORT_NULL;
+    if (!started) {
+      started = true;
+      t0 = rt_.now_ms();
+      if (const char* s = getenv("GTA_JIT_PROF_START")) prof_start = strtoull(s, nullptr, 10);
+      if (const char* e = getenv("GTA_JIT_PROF_END")) prof_end = strtoull(e, nullptr, 10);
+      pcs.reserve(60000);
+      target_thr = mach_thread_self();
+      sampler = std::thread([this]() {
+        while (!stop_flag.load(std::memory_order_relaxed)) {
+          uint64_t el = rt_.now_ms() - t0;
+          if (el >= prof_start && el < prof_end && pcs.size() < 60000) {
+            if (thread_suspend(target_thr) == KERN_SUCCESS) {
+              arm_thread_state64_t st;
+              mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+              if (thread_get_state(target_thr, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&st), &cnt) == KERN_SUCCESS) {
+                pcs.push_back(uint64_t(arm_thread_state64_get_pc(st)));
+              }
+              thread_resume(target_thr);
+            }
+          }
+          usleep(500);
+        }
+      });
+      sampler.detach();
+    } else if (!dumped && rt_.now_ms() - t0 >= prof_end) {
+      dumped = true;
+      stop_flag.store(true, std::memory_order_relaxed);
+      usleep(2000);
+      std::vector<std::tuple<uint64_t, uint64_t, uint32_t>> bmap;
+      bmap.reserve(all_blocks_.size());
+      for (Block* b : all_blocks_) {
+        if (!b->code || b->dead) continue;
+        uint64_t lo = reinterpret_cast<uint64_t>(b->code);
+        bmap.emplace_back(lo, lo + b->hsize, b->eip);
+      }
+      std::sort(bmap.begin(), bmap.end());
+      uint64_t clo = reinterpret_cast<uint64_t>(cache_), chi = clo + cache_size_;
+      uint64_t flo = reinterpret_cast<uint64_t>(fast_cache_), fhi = flo + fast_size_;
+      uint64_t n_tot = pcs.size(), n_gta = 0, n_samp = 0, n_other_jit = 0, n_fast = 0, n_host = 0;
+      std::unordered_map<uint32_t, uint64_t> gta_h, samp_h;
+      std::unordered_map<std::string, uint64_t> host_h;
+      for (uint64_t pc : pcs) {
+        if (pc >= clo && pc < chi) {
+          auto it = std::upper_bound(bmap.begin(), bmap.end(), pc, [](uint64_t v, const auto& e) { return v < std::get<0>(e); });
+          uint32_t eip = 0;
+          if (it != bmap.begin()) { --it; if (pc < std::get<1>(*it)) eip = std::get<2>(*it); }
+          if (eip >= 0x400000 && eip < 0x1000000) { n_gta++; gta_h[eip]++; }
+          else if (eip >= 0x30000000 && eip < 0x30400000) { n_samp++; samp_h[eip]++; }
+          else { n_other_jit++; }
+        } else if (pc >= flo && pc < fhi) {
+          n_fast++;
+        } else {
+          n_host++;
+          Dl_info di{};
+          std::string name;
+          if (dladdr(reinterpret_cast<const void*>(pc), &di) && di.dli_sname) {
+            int status = 0;
+            char* dem = abi::__cxa_demangle(di.dli_sname, nullptr, nullptr, &status);
+            name = (status == 0 && dem) ? dem : di.dli_sname;
+            if (dem) free(dem);
+          } else {
+            char buf[32]; snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)pc); name = buf;
+          }
+          host_h[name]++;
+        }
+      }
+      auto pct = [&](uint64_t v) { return n_tot ? (100.0 * double(v) / double(n_tot)) : 0.0; };
+      fprintf(stderr, "\n=== [jit-prof] window=%llums..%llums samples=%llu ===\n",
+              (unsigned long long)prof_start, (unsigned long long)prof_end, (unsigned long long)n_tot);
+      fprintf(stderr, "[jit-prof] gta_sa=%.1f%% (%llu)  samp=%.1f%% (%llu)  fast_tramp=%.1f%% (%llu)  other_jit=%.1f%% (%llu)  host=%.1f%% (%llu)\n",
+              pct(n_gta), (unsigned long long)n_gta, pct(n_samp), (unsigned long long)n_samp,
+              pct(n_fast), (unsigned long long)n_fast, pct(n_other_jit), (unsigned long long)n_other_jit,
+              pct(n_host), (unsigned long long)n_host);
+      auto print_u32 = [&](const char* label, const std::unordered_map<uint32_t, uint64_t>& m, size_t lim) {
+        std::vector<std::pair<uint64_t, uint32_t>> v;
+        for (auto& [k, c] : m) v.push_back({c, k});
+        std::sort(v.rbegin(), v.rend());
+        fprintf(stderr, "[jit-prof] top %s:\n", label);
+        for (size_t i = 0; i < std::min(lim, v.size()); i++)
+          fprintf(stderr, "  %08x  %5llu  (%5.2f%%)\n", v[i].second, (unsigned long long)v[i].first, pct(v[i].first));
+      };
+      print_u32("gta_sa.exe", gta_h, 30);
+      print_u32("samp.dll", samp_h, 15);
+      std::vector<std::pair<uint64_t, std::string>> hv;
+      for (auto& [k, c] : host_h) hv.push_back({c, k});
+      std::sort(hv.rbegin(), hv.rend());
+      fprintf(stderr, "[jit-prof] top host:\n");
+      for (size_t i = 0; i < std::min(size_t(30), hv.size()); i++)
+        fprintf(stderr, "  %5llu  (%5.2f%%)  %s\n", (unsigned long long)hv[i].first, pct(hv[i].first), hv[i].second.c_str());
+      fprintf(stderr, "=== [/jit-prof] ===\n");
+      fflush(stderr);
     }
   }
   c.budget = kSliceBudget;

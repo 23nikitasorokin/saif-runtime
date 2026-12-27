@@ -18,6 +18,7 @@ All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with 
 ---
 
 ## Performance — Metal Renderer (`src/gfx_metal.mm`)
+- **True zero-ARC fast paths in `get_texture_raw` & `pass_raw` (`add2674`)** — returns borrowed `(__bridge void*)` pointers directly from `textures[id]` and `enc` without routing through `id<MTL*>` autoreleased return values.
 - **Direct Metal encoder IMP caching (`EncImps`)** — caches `class_getMethodImplementation` pointers for `setRenderPipelineState:`, `setVertexBytes:`, `setVertexBufferOffset:`, `setVertexBuffer:`, `setFragmentBytes:`, `setFragmentTexture:`, `setFragmentSamplerState:`, `drawIndexedPrimitives:`, and `drawPrimitives:`, removing `objc_msgSend` lookup overhead across ~1.5–2.5M calls per 5s.
 - **Cached `(vdecl, fvf) -> (Layout, used, lhash)` + `ctz` stream loops + redundant `setVertexBufferOffset:` skip** (`4110559`) — eliminates per-draw layout recomputation, FNV hashing, and ~45 empty stream-loop iterations per draw call.
 - **Cached ring-buffer pointers (`pool_ptr[3]`)** — eliminates `objc_msgSend(contents)` inside `ring_alloc_fast`, `ring_alloc`, and `upload`.
@@ -63,6 +64,7 @@ All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with 
 - **`D3DXLoadSurfaceFromSurface`** — Metal texture readback support for `SetObjectMaterialText` and custom vehicle plates.
 - **`D3DSAMP_BORDERCOLOR` support** in Metal sampler creation (`src/gfx_metal.mm`).
 - **Singleplayer noise muted in SA-MP** — `CPed::Say` (`0x5effe0`), `CAEPedSpeechAudioEntity::AddSayEvent` (`0x4e6550`), and `CWanted::RegisterCrime` (`0x562120`) disabled while preserving server-driven `PlayCrimeReport` (`0x4e7427`).
+- **`samp://` URL scheme handler (`84c6925`)** — registered in `packaging/Info.plist` (`CFBundleURLTypes`) and handled in `src/launcher.mm` (`application:openURLs:` + cold-launch `pendingSampURL`). Supports `samp://host`, `samp://host:port`, and optional `?password=...&nick=...`.
 - **`/reconnect` client command (`0.3.7-R5`)** — registered via `CCmdWindow::AddCmdProc` (`0x30069770`); sends a clean `m_pRakClient->Disconnect(500, 0)` before `Packet_ConnectionLost` and resets `m_dwLastConnectAttempt` (`+0x3d1`) for a proper 3-second wait to avoid `Unacceptable NickName` rejections.
 - **`GetTimeZoneInformation` fix** in `src/win32_kernel.cpp`.
 - **Safe default draw distance (`GTA_DRAW_DIST=1.8`)** — matches vanilla slider maximum; avoids the 22–45 ms GPU spikes and semaphore stalls seen at `2.5`. `GTA_FARCLIP` override is disabled by default (`0`) to avoid skyscraper Z-fighting.

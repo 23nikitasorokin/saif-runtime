@@ -388,26 +388,30 @@ struct Tr {
     a.ldr_w_i(16, XCTX, O_NZCV); a.msr_nzcv(16);
   }
 
-  void goto_dispatch_eip_reg(int w) {  // indirect jump to guest address in w (not w16/w17)
+  void goto_dispatch_eip_reg(int w, bool check_budget = true) {  // indirect jump to guest address in w (not w16/w17)
     Label miss;
-    a.ldr_w_i(16, XCTX, O_BUDGET); a.sub_imm(16, 16, 1); a.str_w_i(16, XCTX, O_BUDGET);
-    // tbnz w16,#31 -> miss
-    size_t tb = a.p - a.start; a.emit(0x37000000 | (31 << 19) | 16);  // patched below
+    size_t tb = 0;
+    if (check_budget) {
+      a.ldr_w_i(16, XCTX, O_BUDGET); a.sub_imm(16, 16, 1); a.str_w_i(16, XCTX, O_BUDGET);
+      // tbnz w16,#31 -> miss
+      tb = a.p - a.start; a.emit(0x37000000 | (31 << 19) | 16);  // patched below
+    }
     a.logic_imm(0, 10, w, (1u << kTblBits) - 1);
     a.lsl_i(10, 10, 4);
     a.ldr_x_i(11, XCTX, O_TBL);
     a.add_r(10, 10, 11, false, 0, 0, true);
-    a.ldr_w_i(11, 10, 0);
+    a.ldp_x(11, 12, 10, 0);               // single paired load: w11 = entry.eip, x12 = entry.code
     a.eor_r(11, 11, w);
     a.cbz_label(11, miss, true);          // entry eip != target -> miss
-    a.ldr_x_i(11, 10, 8);
-    a.br(11);
+    a.br(12);
     a.bind(miss);
     size_t mp = a.p - a.start;
     a.str_w_i(w, XCTX, O_EIP);
     a.b_to(j.exit_stub_);
-    // patch the tbnz to jump to the miss stub (at index mp)
-    a.start[tb] = 0x37000000 | (31 << 19) | ((uint32_t(int(mp) - int(tb)) & 0x3fff) << 5) | 16;
+    if (check_budget) {
+      // patch the tbnz to jump to the miss stub (at index mp)
+      a.start[tb] = 0x37000000 | (31 << 19) | ((uint32_t(int(mp) - int(tb)) & 0x3fff) << 5) | 16;
+    }
   }
 
   // exits to guest code: returns a label to branch to (resolved in emit_tails)
@@ -1100,7 +1104,7 @@ struct Tr {
         uint32_t extra = (nops == 1 && o[0].type == X86_OP_IMM) ? uint32_t(o[0].imm) & 0xffff : 0;
         a.ldr_w(9, XB, G(ESP_G));
         if (4 + extra < 4096) a.add_imm(G(ESP_G), G(ESP_G), 4 + extra); else { imm(10, 4 + extra); a.add_r(G(ESP_G), G(ESP_G), 10); }
-        goto_dispatch_eip_reg(9);
+        goto_dispatch_eip_reg(9, false);
         *ends_block = true; return true;
       }
       default: break;
@@ -2007,25 +2011,21 @@ void Jit::install_fast_thunk(uint32_t addr, const FastThunk& ft) {
   a.add_r(16, XB, 23, false, 0, 0, true);
   a.ldr_w_i(9, 16, 0);
   a.add_imm(23, 23, 4u + ft.pop);
-  // Direct-mapped dispatch on return EIP in w9 (falls back to exit_stub_ on miss or expired slice budget).
+  // Direct-mapped dispatch on return EIP in w9 (falls back to exit_stub_ on miss).
+  // No budget decrement here: returning cannot loop forever without a backward branch or indirect call/jmp.
   Label miss;
-  a.ldr_w_i(16, XCTX, O_BUDGET); a.sub_imm(16, 16, 1); a.str_w_i(16, XCTX, O_BUDGET);
-  size_t tb = a.p - a.start; a.emit(0x37000000 | (31 << 19) | 16);
   a.logic_imm(0, 10, 9, (1u << kTblBits) - 1);
   a.lsl_i(10, 10, 4);
   a.ldr_x_i(11, XCTX, O_TBL);
   a.add_r(10, 10, 11, false, 0, 0, true);
-  a.ldr_w_i(11, 10, 0);
+  a.ldp_x(11, 12, 10, 0);
   a.eor_r(11, 11, 9);
   a.cbz_label(11, miss, true);
-  a.ldr_x_i(11, 10, 8);
-  a.br(11);
+  a.br(12);
   a.bind(miss);
-  size_t mp = a.p - a.start;
   a.str_w_i(9, XCTX, O_EIP);
   a.mov_imm64(16, uint64_t(uintptr_t(exit_stub_)));
   a.br(16);
-  a.start[tb] = 0x37000000 | (31 << 19) | ((uint32_t(int(mp) - int(tb)) & 0x3fff) << 5) | 16;
   size_t bytes = (a.size_bytes() + 15) & ~size_t(15);
   fast_used_ += bytes;
   write_end(code, bytes);

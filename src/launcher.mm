@@ -254,6 +254,7 @@ static const CGFloat kMeterW = 4 * kStripeW + 3 * kStripeGap;
 @property(strong) NSTextField* playersSubtitle;
 @property NSUInteger playersRequest;   // bumped per sheet, so a late answer for a closed sheet is dropped
 @property(strong) NSWindow* connectingSheet;   // "Connecting…" feedback while the game process boots
+@property(copy) NSURL* pendingSampURL;       // samp:// URL received before the launcher UI was ready
 @property(strong) NSTask* gameTask;   // the running multiplayer game, if any
 @property(strong) NSTextField* addServerField;
 @property(strong) NSTextField* addServerHint;
@@ -1497,6 +1498,57 @@ static void open_support_folder(NSString* sub) {
   if (!self.started) [NSApp stop:nil];
 }
 
+- (void)application:(NSApplication*)app openURLs:(NSArray<NSURL*>*)urls {
+  for (NSURL* url in urls) {
+    if (![[url.scheme lowercaseString] isEqualToString:@"samp"]) continue;
+    if (!self.window) { self.pendingSampURL = url; return; }
+    [self handleSampURL:url];
+    return;
+  }
+}
+
+- (void)handleSampURL:(NSURL*)url {
+  NSString* host = url.host;
+  if (!host.length) return;
+  NSInteger port = url.port ? url.port.integerValue : 7777;
+  if (port < 1 || port > 65535) port = 7777;
+  NSString* addr = [NSString stringWithFormat:@"%@:%ld", host, (long)port];
+  NSString *pass = nil, *nick = nil;
+  NSURLComponents* comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+  for (NSURLQueryItem* item in comps.queryItems) {
+    NSString* k = item.name.lowercaseString;
+    if ([k isEqualToString:@"password"] || [k isEqualToString:@"pass"]) pass = item.value;
+    else if ([k isEqualToString:@"nick"] || [k isEqualToString:@"name"]) nick = item.value;
+  }
+  if (!self.multiplayerButton.enabled) {
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert* a = [NSAlert new];
+    a.messageText = @"Cannot connect to SA-MP server";
+    a.informativeText = @"Select a valid GTA: San Andreas folder in Saif first, then click the link again.";
+    [a addButtonWithTitle:@"OK"];
+    [a beginSheetModalForWindow:self.window completionHandler:nil];
+    return;
+  }
+  if (!self.mpWindow) [self openMultiplayer:nil];
+  [self.mpWindow makeKeyAndOrderFront:nil];
+  [NSApp activateIgnoringOtherApps:YES];
+  if (nick.length) self.nicknameField.stringValue = nick;
+  SaifServer* s = [[SaifServer new] autorelease];
+  s.address = addr;
+  s.hostname = addr;
+  s.manual = YES;
+  s.hasPassword = pass.length > 0;
+  if (pass.length) {
+    NSString* resolvedNick = [self.nicknameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    NSCharacterSet* allowed = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789[]().$@_="];
+    if (resolvedNick.length >= 3 && resolvedNick.length <= 20 && [resolvedNick rangeOfCharacterFromSet:allowed.invertedSet].location == NSNotFound) {
+      [self launchMultiplayer:s password:pass nickname:resolvedNick];
+      return;
+    }
+  }
+  [self connectToServer:s];
+}
+
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)app { return NO; }
 
 @end
@@ -1559,6 +1611,7 @@ bool launcher_run(std::string& game_dir) {
     [l startSparkle];
     [l.window makeKeyAndOrderFront:nil];
     if (getenv("SAIF_OPEN_MULTIPLAYER") && l.multiplayerButton.enabled) [l openMultiplayer:nil];   // testing aid
+    if (l.pendingSampURL) { NSURL* u = [[l.pendingSampURL retain] autorelease]; l.pendingSampURL = nil; dispatch_async(dispatch_get_main_queue(), ^{ [l handleSampURL:u]; }); }
     [NSApp activateIgnoringOtherApps:YES];
     [NSApp run];
     if (!l.started || !l.gameDir.length) return false;

@@ -559,6 +559,7 @@ void samp_tick(Runtime& rt) {
       const uint32_t rec_flag = stub + 0x802;
       const uint32_t rec_name = stub + 0xa00;
       const uint32_t rec_fn = stub + 0xa20;
+      const uint32_t gtc_fn = rt.make_thunk("kernel32", "GetTickCount");
       strcpy(reinterpret_cast<char*>(rt.g.ptr(rec_name)), "reconnect");
       {
         uint8_t* h = rt.g.ptr(rec_fn);
@@ -568,10 +569,20 @@ void samp_tick(Runtime& rt) {
         // void __cdecl cmd_reconnect(const char* params)
         hput({0x8b, 0x0d}); himm(0x3026eb94);     // mov ecx, [pNetGame]
         hput({0x85, 0xc9});                       // test ecx, ecx
-        hput({0x74, 0x09});                       // jz .done
+        hput({0x74}); size_t hjz = hn; hput({0}); // jz .done
         hput({0x6a, 0x00});                       // push 0 (dummy Packet*)
         hput({0xb8}); himm(0x3000acf0);           // mov eax, CNetGame::Packet_ConnectionLost
         hput({0xff, 0xd0});                       // call eax (ret 4)
+        // Delay next Connect() by ~4s (GetTickCount + 1000 stored in m_dwLastConnectAttempt @ +0x3d1)
+        // so the server drops the old session before we rejoin and avoids "Unacceptable NickName".
+        hput({0xb8}); himm(gtc_fn);               // mov eax, kernel32!GetTickCount
+        hput({0xff, 0xd0});                       // call eax
+        hput({0x05}); himm(1000);                 // add eax, 1000
+        hput({0x8b, 0x0d}); himm(0x3026eb94);     // mov ecx, [pNetGame]
+        hput({0x85, 0xc9});                       // test ecx, ecx
+        hput({0x74, 0x06});                       // jz .done
+        hput({0x89, 0x81}); himm(0x3d1);          // mov [ecx + 0x3d1], eax
+        h[hjz] = uint8_t(hn - hjz - 1);
         hput({0xc3});                             // .done: ret (__cdecl)
       }
       put({0x80, 0x3d}); imm(rec_flag); put({0x00, 0x0f, 0x84});   // cmp byte [rec_flag],0; je rec_done

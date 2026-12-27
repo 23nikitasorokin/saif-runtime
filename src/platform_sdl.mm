@@ -172,7 +172,19 @@ static NSString* current_input_layout_short() {
   CFRelease(src);
   return code ?: @"?";
 }
+static void switch_input_layout_english() {
+  using FnCopyAscii = void* (*)();
+  using FnSelect = int (*)(void*);
+  void* lib = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY);
+  if (!lib) return;
+  auto fn_ascii = (FnCopyAscii)dlsym(lib, "TISCopyCurrentASCIICapableKeyboardInputSource");
+  auto fn_sel   = (FnSelect)dlsym(lib, "TISSelectInputSource");
+  if (!fn_ascii || !fn_sel) return;
+  void* ascii = fn_ascii();
+  if (ascii) { fn_sel(ascii); CFRelease(ascii); }
+}
 static void fps_ui_create() {
+  switch_input_layout_english();
   static const bool enabled = !getenv("SAIF_FPS_HUD") || strcmp(getenv("SAIF_FPS_HUD"), "0") != 0;
   if (!enabled) return;
   NSWindow* w = (NSWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);

@@ -667,7 +667,7 @@ void samp_tick(Runtime& rt) {
           if (mb > 1024.f) mb = 1024.f;
           cfg_stream_bytes = uint32_t(mb * 1024.f * 1024.f);
         }
-        float dd = env_f("GTA_DRAW_DIST", 2.5f);
+        float dd = env_f("GTA_DRAW_DIST", 1.8f);
         if (dd > 0.f) {
           if (dd < 0.925f) dd = 0.925f;
           if (dd > 5.0f) dd = 5.0f;

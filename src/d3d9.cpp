@@ -745,6 +745,21 @@ DEV(SetRenderState, 2) {
 });
 // Native fast path for SA-MP 0.3.7-R5's 3-call fog helper at 0x300c3d41 (ecx = fog enable, cdecl).
 // Collapses 3 JIT->C++ SetRenderState transitions per material draw into 1, skipping generation bumps when unchanged.
+uint32_t ft_SetSampFog(Ctx* c, uint8_t* base) {
+  uint32_t dev; memcpy(&dev, base + 0x3026eb40, 4);
+  if (!dev) return 0;
+  uint32_t fog = c->r[1];   // ECX
+  D3DState& s = d3d_state();
+  if (s.rs[28] != fog || s.rs[35] != 0 || s.rs[140] != 3) {
+    s.rs[28] = fog;
+    s.rs[35] = 0;
+    s.rs[140] = 3;
+    s.vu_gen++;
+    s.fu_gen++;
+    s.rs_gen++;
+  }
+  return dev;
+}
 API("saif", SetSampFog, -1) {
   uint32_t dev = rt.g.at<uint32_t>(0x3026eb40);
   if (!dev) return 0;
@@ -784,7 +799,15 @@ DEV(GetTextureStageState, 3) { rt.g.at<uint32_t>(rt.arg(3)) = (rt.arg(1) < 8 && 
 DEV(SetSamplerState, 3) { uint32_t s = rt.arg(1), k = rt.arg(2), v = rt.arg(3); if (s < 16 && k < 14) { D3DState& st = d3d_state(); if (st.ss[s][k] != v) { st.ss[s][k] = v; st.ss_gen++; } } return 0; });
 DEV(GetSamplerState, 3) { uint32_t s = rt.arg(1); rt.g.at<uint32_t>(rt.arg(3)) = (s < 16 && rt.arg(2) < 14) ? d3d_state().ss[s][rt.arg(2)] : 0; return 0; });
 DEV(ValidateDevice, 1) { rt.g.at<uint32_t>(rt.arg(1)) = 1; return 0; });
-DEV(SetScissorRect, 1) { D3DState& s = d3d_state(); memcpy(s.scissor, rt.g.ptr(rt.arg(1)), 16); s.rs_gen++; return 0; });
+DEV(SetScissorRect, 1) {
+  D3DState& s = d3d_state();
+  const void* src = rt.g.ptr(rt.arg(1));
+  if (memcmp(s.scissor, src, 16) != 0) {
+    memcpy(s.scissor, src, 16);
+    s.rs_gen++;
+  }
+  return 0;
+});
 DEV(GetScissorRect, 1) { memcpy(rt.g.ptr(rt.arg(1)), d3d_state().scissor, 16); return 0; });
 DEV(SetSoftwareVertexProcessing, 1) { return 0; });
 DEV(SetNPatchMode, 1) { return 0; });

@@ -270,6 +270,8 @@ void samp_tick(Runtime& rt) {
         static const uint8_t kFogOrig[9] = {0xa1, 0x40, 0xeb, 0x26, 0x30, 0x85, 0xc0, 0x74, 0x33};
         if (!memcmp(site, kFogOrig, sizeof kFogOrig)) {
           uint32_t t = rt.make_thunk("saif", "SetSampFog");
+          extern uint32_t ft_SetSampFog(Ctx*, uint8_t*);
+          rt.register_fast_thunk(t, ft_SetSampFog, 0);
           site[0] = 0xe9;
           int32_t rel = int32_t(t - (0x300c3d41 + 5));
           memcpy(site + 1, &rel, 4);

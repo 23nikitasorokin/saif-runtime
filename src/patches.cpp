@@ -1186,6 +1186,65 @@ static uint32_t ft_Multiply3x3MatVec(Ctx* c, uint8_t* base) {
 API("saif", CMatrixMulMat, 0) { return 0; });
 API("saif", Multiply3x3MatVec, 0) { return 0; });
 
+// Native RenderWare RwV3dTransformPoint (0x80d570, cdecl out, in, mat; returns out).
+static uint32_t ft_RwV3dTransformPoint(Ctx* c, uint8_t* base) {
+  uint32_t out_p = ft_arg(c, base, 0), in_p = ft_arg(c, base, 1), mp = ft_arg(c, base, 2);
+  if (out_p < 0x10000 || in_p < 0x10000 || mp < 0x10000) return out_p;
+  const float* m = reinterpret_cast<const float*>(base + mp);
+  const float* v = reinterpret_cast<const float*>(base + in_p);
+  float32x4_t p = vfmaq_n_f32(vld1q_f32(m + 12), vld1q_f32(m + 0), v[0]);
+  p = vfmaq_n_f32(p, vld1q_f32(m + 4), v[1]);
+  p = vfmaq_n_f32(p, vld1q_f32(m + 8), v[2]);
+  rw_store_vec3(reinterpret_cast<float*>(base + out_p), p);
+  return out_p;
+}
+
+API("saif", RwV3dTransformPoint, 0) { return 0; });
+
+// Native CShadowVolume::Render immediate quad batch copy (0x710df2..0x710f8f).
+// Copies up to flush boundary into 0xc4d958 (RxObj3DImmediateVertex[2048]) & 0xc4b958 (uint16[4096]).
+static uint32_t ft_ShadowCopyQuads(Ctx* c, uint8_t* base) {
+  uint32_t sp = c->r[4];
+  uint32_t edi_p = ft_arg(c, base, 0);
+  uint32_t color = ft_arg(c, base, 1);
+  uint32_t rem   = ft_arg(c, base, 2);
+  uint32_t nv = *reinterpret_cast<const uint32_t*>(base + 0xc4b950);
+  uint32_t ni = *reinterpret_cast<const uint32_t*>(base + 0xc4b954);
+  if (nv < 0x7ff && ni < 0xfff && rem > 0) {
+    uint32_t max_q = std::min((0x7ffu - nv) / 6u, (0xfffu - ni) / 6u);
+    uint32_t batch = std::min(rem, max_q);
+    uint8_t* dst_v = base + 0xc4d958 + nv * 0x24u;
+    uint16_t* dst_i = reinterpret_cast<uint16_t*>(base + 0xc4b958 + ni * 2u);
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(base + edi_p - 0x18u);
+    uint16_t idx = uint16_t(ni);
+    for (uint32_t q = 0; q < batch; q++, src += 18) {
+      __builtin_prefetch(src + 36);
+      for (uint16_t k = 0; k < 6; k++) {
+        dst_i[k] = uint16_t(idx + k);
+        uint32_t* dv = reinterpret_cast<uint32_t*>(dst_v);
+        dv[0] = src[k * 3 + 0];
+        dv[1] = src[k * 3 + 1];
+        dv[2] = src[k * 3 + 2];
+        dv[6] = color;
+        dst_v += 0x24;
+      }
+      dst_i += 6;
+      idx = uint16_t(idx + 6);
+    }
+    edi_p += batch * 0x48u;
+    nv += batch * 6u;
+    ni += batch * 6u;
+    rem -= batch;
+    *reinterpret_cast<uint32_t*>(base + 0xc4b950) = nv;
+    *reinterpret_cast<uint32_t*>(base + 0xc4b954) = ni;
+    memcpy(base + sp + 4, &edi_p, 4);
+    memcpy(base + sp + 12, &rem, 4);
+  }
+  return rem;
+}
+
+API("saif", ShadowCopyQuads, 0) { return 0; });
+
 API("saif", RwSkinRigid, 0) { return 0; });
 API("saif", RwSkinIndexedRigid, 0) { return 0; });
 API("saif", RwSkinMatrixBlend, 0) { return 0; });
@@ -1470,6 +1529,43 @@ void apply_guest_patches(Runtime& rt) {
       } else {
         fprintf(stderr, "[patch] %s intrinsic: bytes differ, not applied\n", sk.name);
       }
+    }
+    static const uint8_t rwv_fn[] = {0x55, 0x8b, 0xec, 0x8b, 0x45, 0x10, 0xa9, 0x0f, 0x00, 0x00, 0x00, 0x74, 0x11};
+    uint8_t* mrw = rt.g.ptr(0x80d570);
+    if (!memcmp(mrw, rwv_fn, sizeof rwv_fn)) {
+      uint32_t t = rt.make_thunk("saif", "RwV3dTransformPoint");
+      rt.register_fast_thunk(t, ft_RwV3dTransformPoint, 0);
+      mrw[0] = 0xe9; int32_t rj = int32_t(t - (0x80d570u + 5)); memcpy(mrw + 1, &rj, 4);
+    } else {
+      fprintf(stderr, "[patch] RwV3dTransformPoint intrinsic: bytes differ, not applied\n");
+    }
+    static const uint8_t sq_fn[11] = {0x8d, 0x4f, 0xe8, 0x8b, 0x11, 0x8b, 0x41, 0x04, 0x8b, 0x49, 0x08};
+    uint8_t* msq = rt.g.ptr(0x710df2);
+    if (!memcmp(msq, sq_fn, sizeof sq_fn)) {
+      uint32_t cur = rt.g.heap_alloc(0x60);
+      if (cur) {
+        uint32_t t = rt.make_thunk("saif", "ShadowCopyQuads");
+        rt.register_fast_thunk(t, ft_ShadowCopyQuads, 0);
+        uint8_t* s = rt.g.ptr(cur);
+        // push [esp+0x18]; push esi; push edi; call t; pop edi; add esp,4; pop edx; mov [esp+0x18],edx; test edx,edx; je 0x710f95; <orig 11>; jmp 0x710dfd
+        size_t o = 0;
+        s[o++] = 0xff; s[o++] = 0x74; s[o++] = 0x24; s[o++] = 0x18;
+        s[o++] = 0x56;
+        s[o++] = 0x57;
+        s[o++] = 0xe8; int32_t r0 = int32_t(t - (cur + o + 4)); memcpy(s + o, &r0, 4); o += 4;
+        s[o++] = 0x5f;
+        s[o++] = 0x83; s[o++] = 0xc4; s[o++] = 0x04;
+        s[o++] = 0x5a;
+        s[o++] = 0x89; s[o++] = 0x54; s[o++] = 0x24; s[o++] = 0x18;
+        s[o++] = 0x85; s[o++] = 0xd2;
+        s[o++] = 0x0f; s[o++] = 0x84; int32_t r_done = int32_t(0x710f95u - (cur + o + 4)); memcpy(s + o, &r_done, 4); o += 4;
+        memcpy(s + o, sq_fn, 11); o += 11;
+        s[o++] = 0xe9; int32_t r_cont = int32_t(0x710dfdu - (cur + o + 4)); memcpy(s + o, &r_cont, 4);
+        msq[0] = 0xe9; int32_t rj = int32_t(cur - (0x710df2u + 5)); memcpy(msq + 1, &rj, 4);
+        memset(msq + 5, 0x90, 6);
+      }
+    } else {
+      fprintf(stderr, "[patch] ShadowCopyQuads intrinsic: bytes differ, not applied\n");
     }
   }
   for (auto& p : patches) {

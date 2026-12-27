@@ -1612,6 +1612,9 @@ void apply_guest_patches(Runtime& rt) {
         s[o++] = 0x83; s[o++] = 0xc4; s[o++] = 0x04;
         s[o++] = 0x5a;
         s[o++] = 0x89; s[o++] = 0x54; s[o++] = 0x24; s[o++] = 0x18;
+        // Keep EBP (0xc4b954 idx count) and EBX (0xc4b950 vtx count) in sync for 0x7110f1 flush check!
+        s[o++] = 0x8b; s[o++] = 0x2d; uint32_t a_ni = 0xc4b954u; memcpy(s + o, &a_ni, 4); o += 4;
+        s[o++] = 0x8b; s[o++] = 0x1d; uint32_t a_nv = 0xc4b950u; memcpy(s + o, &a_nv, 4); o += 4;
         s[o++] = 0x85; s[o++] = 0xd2;
         s[o++] = 0x0f; s[o++] = 0x84; int32_t r_done = int32_t(0x710f95u - (cur + o + 4)); memcpy(s + o, &r_done, 4); o += 4;
         memcpy(s + o, sq_fn, 11); o += 11;

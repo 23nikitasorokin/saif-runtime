@@ -1837,6 +1837,10 @@ Block* Jit::translate(uint32_t eip) {
   if (tr.fp_block) tr.fp_reload_top();
   for (size_t i = 0; i < cnt; i++) {
     tr.cur = i;
+    // Collapse `push ss; pop ss` (0x16 0x17, e.g. 0xcb73f2: 87% of remaining Unicorn fallbacks) into a 0-instruction no-op.
+    if (ins[i].size == 1 && ins[i].bytes[0] == 0x16 && i + 1 < cnt && ins[i + 1].size == 1 && ins[i + 1].bytes[0] == 0x17) {
+      i++; done = i + 1; continue;
+    }
     bool ends = false;
     uint32_t* mark = tr.a.p;
     if (!tr.translate_one(&ins[i], &ends)) {

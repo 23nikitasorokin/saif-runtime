@@ -241,20 +241,104 @@ static uint32_t ft_StrICmp(Ctx* c, uint8_t* base) {
     if (!x) return 0;
   }
 }
-static uint32_t ft_TestSphereTriPrecheck(Ctx* c, uint8_t* base) {
-  uint32_t sphere_p = ft_arg(c, base, 1);
-  uint32_t plane_p  = ft_arg(c, base, 4);
-  if (sphere_p < 0x10000 || plane_p < 0x10000) return 1;
-  const int16_t* pl = reinterpret_cast<const int16_t*>(base + plane_p);
-  const float* sp = reinterpret_cast<const float*>(base + sphere_p);
+static inline float v3_dist(float ax, float ay, float az, float bx, float by, float bz) {
+  float dx = ax - bx, dy = ay - by, dz = az - bz;
+  return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+static uint32_t ft_TestSphereTriangle(Ctx* c, uint8_t* base) {
+  uint32_t sphere_p = ft_arg(c, base, 0);
+  uint32_t verts_p  = ft_arg(c, base, 1);
+  uint32_t tri_p    = ft_arg(c, base, 2);
+  uint32_t plane_p  = ft_arg(c, base, 3);
+  if (sphere_p < 0x10000 || verts_p < 0x10000 || tri_p < 0x10000 || plane_p < 0x10000) return 0;
   constexpr float kInv4096 = 1.0f / 4096.0f;
   constexpr float kInv128  = 1.0f / 128.0f;
+  const int16_t* pl = reinterpret_cast<const int16_t*>(base + plane_p);
+  const float* sp = reinterpret_cast<const float*>(base + sphere_p);
+  float cx = sp[0], cy = sp[1], cz = sp[2], r = sp[3];
   float nx = float(pl[0]) * kInv4096;
   float ny = float(pl[1]) * kInv4096;
   float nz = float(pl[2]) * kInv4096;
   float d  = float(pl[3]) * kInv128;
-  float dist = ((nx * sp[0] + nz * sp[2]) + ny * sp[1]) - d;
-  return (fabsf(dist) > sp[3] + 1e-5f) ? 0u : 1u;
+  float plane_dist = ((nx * cx + nz * cz) + ny * cy) - d;
+  float abs_dist = fabsf(plane_dist);
+  if (abs_dist > r) return 0u;
+
+  const uint16_t* tri = reinterpret_cast<const uint16_t*>(base + tri_p);
+  const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
+  const int16_t* p0 = verts + uint32_t(tri[0]) * 3;
+  const int16_t* p1 = verts + uint32_t(tri[1]) * 3;
+  const int16_t* p2 = verts + uint32_t(tri[2]) * 3;
+  float v0x = float(p0[0]) * kInv128, v0y = float(p0[1]) * kInv128, v0z = float(p0[2]) * kInv128;
+  float v1x = float(p1[0]) * kInv128, v1y = float(p1[1]) * kInv128, v1z = float(p1[2]) * kInv128;
+  float v2x = float(p2[0]) * kInv128, v2y = float(p2[1]) * kInv128, v2z = float(p2[2]) * kInv128;
+
+  // Local 2D frame on the triangle plane: axis_x = normalize(v1 - v0), axis_y = Cross(axis_x, normal)
+  float e1x = v1x - v0x, e1y = v1y - v0y, e1z = v1z - v0z;
+  float len1 = sqrtf((e1z * e1z + e1y * e1y) + e1x * e1x);
+  float inv1 = 1.0f / len1;
+  float axx = e1x * inv1, axy = e1y * inv1, axz = e1z * inv1;
+  float ayx = nz * axy - axz * ny;
+  float ayy = axz * nx - nz * axx;
+  float ayz = axx * ny - nx * axy;
+
+  float r2x = v2x - v0x, r2y = v2y - v0y, r2z = v2z - v0z;
+  float u2 = (r2y * axy + r2x * axx) + r2z * axz;
+  float w2 = (r2x * ayx + r2z * ayz) + r2y * ayy;
+
+  float rcx = cx - v0x, rcy = cy - v0y, rcz = cz - v0z;
+  float uc = (rcx * axx + rcz * axz) + rcy * axy;
+  float wc = (rcx * ayx + rcz * ayz) + rcy * ayy;
+
+  int inside = 0;
+  bool in0 = false, in1 = false;
+  float c0 = wc * len1;
+  if (c0 >= 0.0f) { inside++; in0 = true; }
+  float c1 = uc * w2 - wc * u2;
+  if (c1 >= 0.0f) { inside++; in1 = true; }
+  float e2u = u2 - len1, e2w = w2;
+  float p2u = uc - len1, p2w = wc;
+  float c2 = e2u * p2w - p2u * e2w;
+  if (c2 >= 0.0f) { inside++; }
+
+  float dist;
+  switch (inside) {
+    case 0:
+      return 0u;
+    case 1:
+      if (in0)      dist = v3_dist(cx, cy, cz, v2x, v2y, v2z);
+      else if (in1) dist = v3_dist(cx, cy, cz, v1x, v1y, v1z);
+      else          dist = v3_dist(cx, cy, cz, v0x, v0y, v0z);
+      break;
+    case 2: {
+      float d2d;
+      if (!in0) {
+        float l2 = len1 * len1;
+        float t = (uc * len1) / l2;
+        if (t <= 0.0f)      dist = v3_dist(cx, cy, cz, v0x, v0y, v0z);
+        else if (t >= 1.0f) dist = v3_dist(cx, cy, cz, v1x, v1y, v1z);
+        else { d2d = c0 / len1; dist = sqrtf(d2d * d2d + plane_dist * plane_dist); }
+      } else if (!in1) {
+        float l2 = w2 * w2 + u2 * u2;
+        float t = (wc * w2 + uc * u2) / l2;
+        if (t <= 0.0f)      dist = v3_dist(cx, cy, cz, v0x, v0y, v0z);
+        else if (t >= 1.0f) dist = v3_dist(cx, cy, cz, v2x, v2y, v2z);
+        else { d2d = (uc * w2 - wc * u2) / sqrtf(l2); dist = sqrtf(d2d * d2d + plane_dist * plane_dist); }
+      } else {
+        float l2 = e2w * e2w + e2u * e2u;
+        float t = (p2u * e2u + p2w * e2w) / l2;
+        if (t <= 0.0f)      dist = v3_dist(cx, cy, cz, v1x, v1y, v1z);
+        else if (t >= 1.0f) dist = v3_dist(cx, cy, cz, v2x, v2y, v2z);
+        else { d2d = (p2w * e2u - p2u * e2w) / sqrtf(l2); dist = sqrtf(d2d * d2d + plane_dist * plane_dist); }
+      }
+      break;
+    }
+    case 3:
+    default:
+      dist = abs_dist;
+      break;
+  }
+  return (dist < r) ? 1u : 0u;
 }
 static uint32_t ft_ProcessLineTriPrecheck(Ctx* c, uint8_t* base) {
   uint32_t line_p  = ft_arg(c, base, 1);
@@ -717,28 +801,18 @@ void apply_guest_patches(Runtime& rt) {
     static const uint8_t line_fn[]   = {0x83, 0xec, 0x28, 0x8b, 0x54, 0x24, 0x38};   // sub esp,0x28; mov edx,[esp+0x38]
     uint8_t* ms = rt.g.ptr(0x4165b0);
     uint8_t* ml = rt.g.ptr(0x413ac0);
-    bool do_s = !memcmp(ms, sphere_fn, sizeof sphere_fn);
-    bool do_l = !memcmp(ml, line_fn, sizeof line_fn);
-    if (do_s || do_l) {
+    if (!memcmp(ms, sphere_fn, sizeof sphere_fn)) {
+      uint32_t t = rt.make_thunk("saif", "TestSphereTriPrecheck");
+      rt.register_fast_thunk(t, ft_TestSphereTriangle, 0);
+      ms[0] = 0xe9; int32_t rj = int32_t(t - (0x4165b0u + 5)); memcpy(ms + 1, &rj, 4);
+      ms[5] = 0x90;
+    } else {
+      fprintf(stderr, "[patch] TestSphereTriangle intrinsic: bytes differ, not applied\n");
+    }
+    if (!memcmp(ml, line_fn, sizeof line_fn)) {
       // Use heap_alloc instead of virtual_alloc so vm_top_ stays at 0x30000000 for samp.dll!
-      uint32_t page = rt.g.heap_alloc(0x100);
-      uint32_t cur = page;
-      if (do_s && page) {
-        uint32_t t = rt.make_thunk("saif", "TestSphereTriPrecheck");
-        rt.register_fast_thunk(t, ft_TestSphereTriPrecheck, 0);
-        uint8_t* s = rt.g.ptr(cur);
-        // call t; test al,al; jne +1; ret; sub esp,0xc8; jmp 0x4165b6
-        s[0] = 0xe8; int32_t r0 = int32_t(t - (cur + 5)); memcpy(s + 1, &r0, 4);
-        s[5] = 0x84; s[6] = 0xc0; s[7] = 0x75; s[8] = 0x01; s[9] = 0xc3;
-        s[10] = 0x81; s[11] = 0xec; uint32_t imm = 0xc8; memcpy(s + 12, &imm, 4);
-        s[16] = 0xe9; int32_t r1 = int32_t(0x4165b6u - (cur + 21)); memcpy(s + 17, &r1, 4);
-        ms[0] = 0xe9; int32_t rj = int32_t(cur - (0x4165b0u + 5)); memcpy(ms + 1, &rj, 4);
-        ms[5] = 0x90;
-        cur += 32;
-      } else if (!do_s) {
-        fprintf(stderr, "[patch] TestSphereTriPrecheck intrinsic: bytes differ, not applied\n");
-      }
-      if (do_l && page) {
+      uint32_t cur = rt.g.heap_alloc(0x100);
+      if (cur) {
         uint32_t t = rt.make_thunk("saif", "ProcessLineTriPrecheck");
         rt.register_fast_thunk(t, ft_ProcessLineTriPrecheck, 0);
         uint8_t* s = rt.g.ptr(cur);
@@ -750,10 +824,9 @@ void apply_guest_patches(Runtime& rt) {
         s[17] = 0xe9; int32_t r1 = int32_t(0x413ac7u - (cur + 22)); memcpy(s + 18, &r1, 4);
         ml[0] = 0xe9; int32_t rj = int32_t(cur - (0x413ac0u + 5)); memcpy(ml + 1, &rj, 4);
         ml[5] = 0x90; ml[6] = 0x90;
-        cur += 32;
-      } else if (!do_l) {
-        fprintf(stderr, "[patch] ProcessLineTriPrecheck intrinsic: bytes differ, not applied\n");
       }
+    } else {
+      fprintf(stderr, "[patch] ProcessLineTriPrecheck intrinsic: bytes differ, not applied\n");
     }
   }
   for (auto& p : patches) {

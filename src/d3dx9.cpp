@@ -270,7 +270,12 @@ struct V2D { float x, y, z, rhw; uint32_t color; float u, v; };
 struct StateGuard {
   std::unique_ptr<D3DState> saved;
   StateGuard() : saved(new D3DState(d3d_state())) {}
-  ~StateGuard() { d3d_state() = *saved; }
+  ~StateGuard() {
+    D3DState& cur = d3d_state();
+    uint64_t rg = cur.rs_gen + 1, vg = cur.vu_gen + 1, fg = cur.fu_gen + 1, sg = cur.ss_gen + 1;
+    cur = *saved;
+    cur.rs_gen = rg; cur.vu_gen = vg; cur.fu_gen = fg; cur.ss_gen = sg;
+  }
 };
 static void setup_2d(D3DState& s, uint32_t tex) {
   s.rs[7] = 0; s.rs[14] = 0; s.rs[15] = 0; s.rs[19] = 5; s.rs[20] = 6; s.rs[22] = 1; s.rs[27] = 1; s.rs[28] = 0; s.rs[52] = 0; s.rs[137] = 0; s.rs[168] = 0xf; s.rs[174] = 0;
@@ -278,6 +283,7 @@ static void setup_2d(D3DState& s, uint32_t tex) {
   s.tss[1][1] = 1; s.tss[1][4] = 1;
   s.ss[0][1] = s.ss[0][2] = 3; s.ss[0][5] = s.ss[0][6] = 2; s.ss[0][7] = 0;
   s.textures[0] = tex; s.vs = s.ps = 0; s.vdecl = 0; s.fvf = 0x144;
+  s.rs_gen++; s.vu_gen++; s.fu_gen++; s.ss_gen++;
 }
 static void draw_tris(Runtime& rt, uint32_t tex, const V2D* v, uint32_t n) {
   StateGuard g;

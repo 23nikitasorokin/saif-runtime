@@ -1082,7 +1082,7 @@ struct MetalGfx : Gfx {
     }
   }
 
-  struct Tex { id<MTLTexture> t = nil; uint64_t version = ~0ull; };
+  struct Tex { id<MTLTexture> t = nil; uint64_t version = ~0ull, last_use = 0; };
   std::vector<Tex> textures;
   std::unordered_map<uint64_t, id<MTLRenderPipelineState>> psos;
   std::map<std::array<uint32_t, 16>, id<MTLDepthStencilState>> dsss;
@@ -1260,8 +1260,11 @@ struct MetalGfx : Gfx {
     // passing through get_texture()'s autoreleased return value (~500k+ draws/5s).
     const D3DObj& o = d3d_obj(id);
     if (o.kind == D3DObj::Texture && !o.is_rt && id < textures.size()) {
-      const Tex& t = textures[id];
-      if (t.t && t.version == o.version) return (__bridge void*)t.t;
+      Tex& t = textures[id];
+      if (t.t && t.version == o.version) {
+        if (t.last_use != cb_seq) t.last_use = cb_seq;
+        return (__bridge void*)t.t;
+      }
     }
     return (__bridge void*)get_texture(rt, id);
   }
@@ -1271,7 +1274,10 @@ struct MetalGfx : Gfx {
     if (o.is_rt) return ensure_tgt(id)->color;
     if (id >= textures.size()) textures.resize(size_t(id) + 1);
     Tex& t = textures[id];
-    if (t.t && t.version == o.version) return t.t;
+    if (t.t && t.version == o.version) {
+      if (t.last_use != cb_seq) t.last_use = cb_seq;
+      return t.t;
+    }
     if (o.lv.empty() || !o.lv[0].data) return nil;
     uint32_t f = o.format;
     MTLPixelFormat pf = MTLPixelFormatBGRA8Unorm;
@@ -1286,7 +1292,7 @@ struct MetalGfx : Gfx {
       case F_R5G6B5: case F_A1R5G5B5: case F_X1R5G5B5: case F_A4R4G4B4: case F_X4R4G4B4: conv = true; break;
       default: return nil;
     }
-    if (!t.t || t.t.width != o.width || t.t.height != o.height || t.t.pixelFormat != pf || t.t.mipmapLevelCount != o.lv.size()) {
+    if (!t.t || t.last_use > done_cb.load() || t.t.width != o.width || t.t.height != o.height || t.t.pixelFormat != pf || t.t.mipmapLevelCount != o.lv.size()) {
       MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:o.width height:o.height mipmapped:o.lv.size() > 1];
       if (o.lv.size() > 1) d.mipmapLevelCount = o.lv.size();
       if (f == F_L8) d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleRed, MTLTextureSwizzleRed, MTLTextureSwizzleOne);
@@ -1320,6 +1326,7 @@ struct MetalGfx : Gfx {
       [t.t replaceRegion:r mipmapLevel:i withBytes:src bytesPerRow:pitch];
     }
     t.version = o.version;
+    t.last_use = cb_seq;
     return t.t;
   }
 
@@ -2391,12 +2398,10 @@ struct MetalGfx : Gfx {
         }
       }
       if (!C.have_vu || C.vu_gen != st.vu_gen || C.vu_xform != l.transformed) {
-        if (!C.have_vu || !l.transformed || !C.vu_xform) {
-          fill_dvu(st, l, C.vu);
-          C.have_vu = true;
-          eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.vu, sizeof C.vu, 1);
-        }
+        fill_dvu(st, l, C.vu);
+        C.have_vu = true;
         C.vu_gen = st.vu_gen; C.vu_xform = l.transformed;
+        eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.vu, sizeof C.vu, 1);
       }
       if (vbuf == C.vbuf) { if (voff != C.voff) { C.voff = voff; eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), voff, 0); } }
       else { C.vbuf = vbuf; C.voff = voff; eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), vbuf, voff, 0); }
@@ -2650,7 +2655,7 @@ struct MetalGfx : Gfx {
     }
   }
 
-  void release_object(uint32_t id) override { if (id < textures.size()) textures[id] = Tex(); if (id < vcache.size()) vcache[id].clear(); if (id < icache.size()) icache[id] = IEntry(); rawvb.erase(id); rawib.erase(id); sprogs.erase(id); }
+  void release_object(uint32_t id) override { if (id < textures.size()) textures[id] = Tex(); if (id < vcache.size()) vcache[id].clear(); if (id < icache.size()) icache[id] = IEntry(); if (id < raw_ff_vb.size()) raw_ff_vb[id] = RawBuf(); rawvb.erase(id); rawib.erase(id); sprogs.erase(id); }
 };
 
 void gfx_metal_install() { set_gfx(std::unique_ptr<Gfx>(new MetalGfx())); }

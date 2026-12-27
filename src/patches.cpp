@@ -296,6 +296,8 @@ static uint32_t ft_TestSphereTriangle(Ctx* c, uint8_t* base) {
                              reinterpret_cast<const int16_t*>(base + plane_p)) ? 1u : 0u;
 }
 static uint32_t ft_ProcessLineTriPrecheck(Ctx* c, uint8_t* base) {
+  // Called via stub `call t; ...`, so stack has +4 byte stub return address:
+  // arg0=line at ft_arg(1), arg1=verts at ft_arg(2), arg2=tri at ft_arg(3), arg3=plane at ft_arg(4).
   uint32_t line_p  = ft_arg(c, base, 1);
   uint32_t plane_p = ft_arg(c, base, 4);
   if (line_p < 0x10000 || plane_p < 0x10000) return 1u;
@@ -333,11 +335,19 @@ static uint32_t ft_Im3DCopy16(Ctx* c, uint8_t* base) {
   return 0u;
 }
 static uint32_t ft_Control87(Ctx* c, uint8_t* base) {
-  static uint16_t s_cw = 0x037f;   // default x87 CW
   uint32_t new_val = ft_arg(c, base, 0);
   uint32_t mask    = ft_arg(c, base, 1);
-  uint16_t old_cw  = s_cw;
-  s_cw = uint16_t((new_val & mask) | (old_cw & ~mask));
+  uint16_t old_cw  = c->fcw;
+  uint16_t new_cw  = uint16_t((new_val & mask) | (old_cw & ~mask));
+  c->fcw = new_cw;
+  // Sync x87 RC (bits 11:10) -> ARM64 FPCR.RMode (bits 23:22), swapping bit order
+  // (x87: 00=RN, 01=RM, 10=RP, 11=RZ; ARM64: 00=RN, 01=RP, 10=RM, 11=RZ).
+  uint32_t rc    = (new_cw >> 10) & 3u;
+  uint32_t rmode = ((rc & 1u) << 1) | (rc >> 1);
+  uint64_t fpcr  = 0;
+  asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+  uint64_t target = (fpcr & ~(3ull << 22)) | (uint64_t(rmode) << 22);
+  if (target != fpcr) asm volatile("msr fpcr, %0" :: "r"(target));
   return uint32_t(int32_t(int16_t(old_cw)));
 }
 static inline bool sphere_tri_hit_core(float cx, float cy, float cz, float r, const int16_t* verts, const uint16_t* tri, const int16_t* pl) {
@@ -1033,6 +1043,7 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
   const uint8_t* ext_verts = base + ext_off;
 
   for (int32_t i = tri_idx; i < tri_cnt; i++) {
+    if (num + 3 >= cap) { tri_idx = i; break; }
     const uint16_t* t = reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8);
     uint32_t i0 = t[0], i1 = t[1], i2 = t[2];
     const float* v0 = reinterpret_cast<const float*>(verts + i0 * 12);
@@ -1053,19 +1064,20 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
         toggle_one(uint16_t(i1), uint16_t(i2));
         toggle_one(uint16_t(i2), uint16_t(i0));
       } else {
-        use_hash = false;
+        if (use_hash) {
+          if (n > 0) memcpy(p, l_edge, n * 4u);
+          use_hash = false;
+        }
         toggle_linear(uint16_t(i0), uint16_t(i1));
         toggle_linear(uint16_t(i1), uint16_t(i2));
         toggle_linear(uint16_t(i2), uint16_t(i0));
       }
-      if (num + 3 >= cap) { tri_idx = i; break; }
       float* dst = out + num * 3;
       dst[0] = ev0[0]; dst[1] = ev0[1]; dst[2] = ev0[2];
       dst[3] = ev2[0]; dst[4] = ev2[1]; dst[5] = ev2[2];
       dst[6] = ev1[0]; dst[7] = ev1[1]; dst[8] = ev1[2];
       num += 3;
     } else {
-      if (num + 3 >= cap) { tri_idx = i; break; }
       float* dst = out + num * 3;
       dst[0] = ev0[0] + dx; dst[1] = ev0[1] + dy; dst[2] = ev0[2] + dz;
       dst[3] = ev2[0] + dx; dst[4] = ev2[1] + dy; dst[5] = ev2[2] + dz;

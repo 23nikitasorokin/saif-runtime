@@ -357,6 +357,207 @@ static uint32_t ft_ProcessLineTriPrecheck(Ctx* c, uint8_t* base) {
   if (d0 * d1 > 0.0f && fabsf(d0) > 1e-5f && fabsf(d1) > 1e-5f) return 0u;
   return 1u;
 }
+static uint32_t ft_EntityGetIsTouching(Ctx* c, uint8_t* base) {
+  uint32_t ent = c->r[1];   // ECX
+  uint32_t centre_p = ft_arg(c, base, 0);
+  if (ent < 0x10000 || centre_p < 0x10000) return 0u;
+  uint32_t radius_bits = ft_arg(c, base, 1);
+  float radius; memcpy(&radius, &radius_bits, 4);
+  int16_t mid; memcpy(&mid, base + ent + 0x22, 2);
+  uint32_t model; memcpy(&model, base + 0xa9b0c8u + uint32_t(int32_t(mid) * 4), 4);
+  if (model < 0x10000) return 0u;
+  uint32_t col; memcpy(&col, base + model + 0x14, 4);
+  if (col < 0x10000) return 0u;
+  const float* boff = reinterpret_cast<const float*>(base + col + 0x18);
+  float vx = boff[0], vy = boff[1], vz = boff[2];
+  float col_r; memcpy(&col_r, base + col + 0x24, 4);
+  float wx, wy, wz;
+  uint32_t mp; memcpy(&mp, base + ent + 0x14, 4);
+  if (mp > 0x10000) {
+    const float* m = reinterpret_cast<const float*>(base + mp);
+    wx = (m[8]  * vz + m[4] * vy) + m[0] * vx + m[12];
+    wy = (m[9]  * vz + m[5] * vy) + m[1] * vx + m[13];
+    wz = (m[10] * vz + m[6] * vy) + m[2] * vx + m[14];
+  } else {
+    const float* pl = reinterpret_cast<const float*>(base + ent + 4);
+    float cs = cosf(pl[3]), sn = sinf(pl[3]);
+    wx = (cs * vx - sn * vy) + pl[0];
+    wy = (cs * vy + sn * vx) + pl[1];
+    wz = vz + pl[2];
+  }
+  const float* ct = reinterpret_cast<const float*>(base + centre_p);
+  float dx = wx - ct[0], dy = wy - ct[1], dz = wz - ct[2];
+  float rsum = col_r + radius;
+  return ((dz * dz + dy * dy + dx * dx) <= (rsum * rsum)) ? 1u : 0u;
+}
+static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
+  uint32_t orig_esp = c->r[4] + 4;   // esp before `call thunk`
+  uint32_t arr_p; memcpy(&arr_p, base + orig_esp + 0x54, 4);
+  if (arr_p < 0x10000) return 0u;
+  c->r[5] = arr_p;   // EBP = arr_p (expected at 0x7100ff)
+  uint32_t geom_p; memcpy(&geom_p, base + orig_esp + 0x68, 4);
+  uint32_t verts_p; memcpy(&verts_p, base + orig_esp + 0x70, 4);
+  uint32_t mesh_p = c->r[6];   // ESI
+  uint32_t ext_off = c->r[3];  // EBX
+  if (geom_p < 0x10000 || verts_p < 0x10000 || mesh_p < 0x10000) return 0u;
+  uint32_t tris_p; memcpy(&tris_p, base + geom_p + 0x2c, 4);
+  if (tris_p < 0x10000) return 0u;
+  int32_t tri_idx, tri_cnt;
+  memcpy(&tri_idx, base + orig_esp + 0x24, 4);
+  memcpy(&tri_cnt, base + orig_esp + 0x28, 4);
+  if (tri_idx >= tri_cnt) return 0u;
+
+  float lx, ly, lz, ex, ey, ez, elen;
+  memcpy(&lx, base + orig_esp + 0xf8, 4);
+  memcpy(&ly, base + orig_esp + 0x58, 4);
+  memcpy(&lz, base + orig_esp + 0x6c, 4);
+  memcpy(&ex, base + orig_esp + 0x2c, 4);
+  memcpy(&ey, base + orig_esp + 0x30, 4);
+  memcpy(&ez, base + orig_esp + 0x34, 4);
+  memcpy(&elen, base + orig_esp + 0x1c, 4);
+  float dx = ex * elen, dy = ey * elen, dz = ez * elen;
+
+  int32_t cap, num;
+  uint32_t out_p;
+  memcpy(&cap, base + mesh_p + 0x08, 4);
+  memcpy(&num, base + mesh_p + 0x0c, 4);
+  memcpy(&out_p, base + mesh_p + 0x10, 4);
+  if (out_p < 0x10000) return 0u;
+
+  uint16_t* cnt_ptr = reinterpret_cast<uint16_t*>(base + orig_esp + 0x50);
+  uint32_t* p = reinterpret_cast<uint32_t*>(base + arr_p);
+  uint32_t n = *cnt_ptr;
+
+  // O(1) generation-stamped hash table for edge pair toggle (preserves exact swap-with-last array layout)
+  static constexpr uint32_t kHashSize = 2048;
+  static constexpr uint32_t kHashMask = kHashSize - 1;
+  static uint32_t h_key[kHashSize];
+  static uint16_t h_idx[kHashSize];
+  static uint16_t h_gen[kHashSize];
+  static uint16_t cur_gen = 0;
+  if (++cur_gen == 0) { memset(h_gen, 0, sizeof h_gen); cur_gen = 1; }
+  uint16_t gen = cur_gen;
+  auto h_insert = [&](uint32_t key, uint16_t idx) {
+    uint32_t s = (key * 2654435761u) >> 21;
+    while (h_gen[s & kHashMask] == gen) s++;
+    s &= kHashMask;
+    h_gen[s] = gen; h_key[s] = key; h_idx[s] = idx;
+  };
+  auto h_set_idx = [&](uint32_t key, uint16_t new_idx) {
+    uint32_t s = (key * 2654435761u) >> 21;
+    for (;;) {
+      s &= kHashMask;
+      if (h_gen[s] == gen && h_key[s] == key) { h_idx[s] = new_idx; return; }
+      s++;
+    }
+  };
+  auto toggle_one = [&](uint16_t a, uint16_t b) {
+    uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
+    uint32_t ckey = lo | (hi << 16);
+    uint32_t s = (ckey * 2654435761u) >> 21;
+    uint32_t first_tomb = kHashSize;
+    for (uint32_t probes = 0; probes < kHashSize; probes++) {
+      uint32_t slot = (s + probes) & kHashMask;
+      if (h_gen[slot] != gen) {
+        if (n < 65000) {
+          uint32_t ins = (first_tomb != kHashSize) ? first_tomb : slot;
+          p[n] = uint32_t(a) | (uint32_t(b) << 16);
+          h_gen[ins] = gen; h_key[ins] = ckey; h_idx[ins] = uint16_t(n);
+          n++;
+        }
+        return;
+      }
+      if (h_key[slot] == 0xffffffffu) {
+        if (first_tomb == kHashSize) first_tomb = slot;
+        continue;
+      }
+      if (h_key[slot] == ckey) {
+        uint32_t idx = h_idx[slot];
+        h_key[slot] = 0xffffffffu;   // tombstone (keep gen == cur_gen so probe chain stays intact)
+        if (n > 1 && idx != n - 1) {
+          uint32_t moved = p[n - 1];
+          p[idx] = moved;
+          uint16_t ma = uint16_t(moved), mb = uint16_t(moved >> 16);
+          uint32_t mlo = ma < mb ? ma : mb, mhi = ma < mb ? mb : ma;
+          h_set_idx(mlo | (mhi << 16), uint16_t(idx));
+        }
+        n--;
+        return;
+      }
+    }
+  };
+  auto seed_existing = [&]() {
+    for (uint32_t k = 0; k < n; k++) {
+      uint32_t e = p[k];
+      uint16_t a = uint16_t(e), b = uint16_t(e >> 16);
+      uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
+      h_insert(lo | (hi << 16), uint16_t(k));
+    }
+  };
+  if (n > 0 && n < 1024) seed_existing();
+  bool use_hash = (n < 1024);
+
+  auto toggle_linear = [&](uint16_t a, uint16_t b) {
+    uint32_t k1 = uint32_t(a) | (uint32_t(b) << 16);
+    uint32_t k2 = uint32_t(b) | (uint32_t(a) << 16);
+    for (uint32_t i = 0; i < n; i++) {
+      if (p[i] == k1 || p[i] == k2) { if (n > 1) p[i] = p[n - 1]; n--; return; }
+    }
+    p[n++] = k1;
+  };
+
+  float* out = reinterpret_cast<float*>(base + out_p);
+  const uint8_t* tris = base + tris_p;
+  const uint8_t* verts = base + verts_p;
+  const uint8_t* ext_verts = base + verts_p + ext_off;
+
+  for (int32_t i = tri_idx; i < tri_cnt; i++) {
+    const uint16_t* t = reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8);
+    uint32_t i0 = t[0], i1 = t[1], i2 = t[2];
+    const float* v0 = reinterpret_cast<const float*>(verts + i0 * 12);
+    const float* v1 = reinterpret_cast<const float*>(verts + i1 * 12);
+    const float* v2 = reinterpret_cast<const float*>(verts + i2 * 12);
+    float e1x = v1[0] - v0[0], e1y = v1[1] - v0[1], e1z = v1[2] - v0[2];
+    float e2x = v2[0] - v0[0], e2y = v2[1] - v0[1], e2z = v2[2] - v0[2];
+    float nx = e2z * e1y - e2y * e1z;
+    float ny = e2x * e1z - e2z * e1x;
+    float nz = e2y * e1x - e2x * e1y;
+    float dot = (nz * lz + ny * ly) + nx * lx;
+    const float* ev0 = reinterpret_cast<const float*>(ext_verts + i0 * 12);
+    const float* ev1 = reinterpret_cast<const float*>(ext_verts + i1 * 12);
+    const float* ev2 = reinterpret_cast<const float*>(ext_verts + i2 * 12);
+    if (dot >= 0.0f) {
+      if (use_hash && n < 1024) {
+        toggle_one(uint16_t(i0), uint16_t(i2));
+        toggle_one(uint16_t(i2), uint16_t(i1));
+        toggle_one(uint16_t(i1), uint16_t(i0));
+      } else {
+        use_hash = false;
+        toggle_linear(uint16_t(i0), uint16_t(i2));
+        toggle_linear(uint16_t(i2), uint16_t(i1));
+        toggle_linear(uint16_t(i1), uint16_t(i0));
+      }
+      if (num + 3 >= cap) { tri_idx = i; break; }
+      float* dst = out + num * 3;
+      dst[0] = ev0[0]; dst[1] = ev0[1]; dst[2] = ev0[2];
+      dst[3] = ev2[0]; dst[4] = ev2[1]; dst[5] = ev2[2];
+      dst[6] = ev1[0]; dst[7] = ev1[1]; dst[8] = ev1[2];
+      num += 3;
+    } else {
+      if (num + 3 >= cap) { tri_idx = i; break; }
+      float* dst = out + num * 3;
+      dst[0] = ev0[0] + dx; dst[1] = ev0[1] + dy; dst[2] = ev0[2] + dz;
+      dst[3] = ev2[0] + dx; dst[4] = ev2[1] + dy; dst[5] = ev2[2] + dz;
+      dst[6] = ev1[0] + dx; dst[7] = ev1[1] + dy; dst[8] = ev1[2] + dz;
+      num += 3;
+    }
+    tri_idx = i + 1;
+  }
+  *cnt_ptr = uint16_t(n);
+  memcpy(base + mesh_p + 0x0c, &num, 4);
+  memcpy(base + orig_esp + 0x24, &tri_idx, 4);
+  return 0u;
+}
 static uint32_t ft_EdgeToggle3(Ctx* c, uint8_t* base) {
   uint32_t orig_esp = c->r[4] + 4;
   uint32_t arr; memcpy(&arr, base + orig_esp + 0x54, 4);
@@ -653,6 +854,14 @@ API("saif", GetAnimBlock, -1) {
   return 0;
 });
 
+API("saif", EntityGetIsTouching, 2) {
+  return 0;
+});
+
+API("saif", ShadowVolumeLoop, 0) {
+  return 0;
+});
+
 API("saif", TestSphereTriPrecheck, 0) {
   return 1;
 });
@@ -692,6 +901,26 @@ void apply_guest_patches(Runtime& rt) {
       rt.register_fast_thunk(t, ft_RwMatrixMultiply, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x8572a0 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] RwMatrixMultiply intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t sv_orig[11] = {0x8b, 0x7c, 0x24, 0x70, 0x8d, 0xa4, 0x24, 0x00, 0x00, 0x00, 0x00};
+    uint8_t* m = rt.g.ptr(0x70fd25);
+    if (!memcmp(m, sv_orig, sizeof sv_orig)) {
+      uint32_t t = rt.make_thunk("saif", "ShadowVolumeLoop");
+      rt.register_fast_thunk(t, ft_ShadowVolumeLoop, 0);
+      m[0] = 0xe8; int32_t r0 = int32_t(t - (0x70fd25u + 5)); memcpy(m + 1, &r0, 4);
+      m[5] = 0xe9; int32_t r1 = int32_t(0x7100ffu - (0x70fd25u + 10)); memcpy(m + 6, &r1, 4);
+      m[10] = 0x90;
+    } else fprintf(stderr, "[patch] ShadowVolumeLoop intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t git_orig[10] = {0x83, 0xec, 0x0c, 0x56, 0x8b, 0xf1, 0x0f, 0xbf, 0x46, 0x22};
+    uint8_t* m = rt.g.ptr(0x5344b0);
+    if (!memcmp(m, git_orig, sizeof git_orig)) {
+      uint32_t t = rt.make_thunk("saif", "EntityGetIsTouching");
+      rt.register_fast_thunk(t, ft_EntityGetIsTouching, 8);
+      m[0] = 0xe9; int32_t rel = int32_t(t - (0x5344b0u + 5)); memcpy(m + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] EntityGetIsTouching intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
     static const uint8_t et3_orig[16] = {0x8b, 0x44, 0x24, 0x20, 0x8b, 0x6c, 0x24, 0x54, 0x8b, 0x7c, 0x24, 0x18, 0x50, 0x8d, 0x54, 0x24};

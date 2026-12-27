@@ -1071,22 +1071,15 @@ static uint32_t ft_RwSkinIndexedRigid(Ctx* c, uint8_t* base) {
 }
 
 // Native RenderWare _rpSkinIntelSSEMatrixBlend (0x7cac60): up to 4 weighted bones per vertex.
-static uint32_t ft_RwSkinMatrixBlend(Ctx* c, uint8_t* base) {
-  uint32_t n = ft_arg(c, base, 0);
-  if (!n) return 0;
-  const float* w = reinterpret_cast<const float*>(base + ft_arg(c, base, 1));
-  const uint8_t* idx = base + ft_arg(c, base, 2);
-  const uint8_t* mats = base + ft_arg(c, base, 3);
-  uint32_t dp_p = ft_arg(c, base, 4);
-  uint32_t sp_p = ft_arg(c, base, 5);
-  uint32_t dn_p = ft_arg(c, base, 6);
-  uint32_t sn_p = ft_arg(c, base, 7);
-  uint32_t stride = ft_arg(c, base, 8);
-  const float* sp = reinterpret_cast<const float*>(base + sp_p);
-  uint8_t* dp = base + dp_p;
-  const float* sn = sn_p ? reinterpret_cast<const float*>(base + sn_p) : nullptr;
-  uint8_t* dn = sn_p ? (base + dn_p) : nullptr;
+template<bool HasNrm>
+static void rw_skin_blend_loop(
+    uint32_t n, const float* __restrict w, const uint8_t* __restrict idx,
+    const uint8_t* __restrict mats, const float* __restrict sp, uint8_t* __restrict dp,
+    const float* __restrict sn, uint8_t* __restrict dn, uint32_t stride) {
   for (uint32_t i = 0; i < n; i++, w += 4, idx += 4, sp += 3, dp += stride) {
+    __builtin_prefetch(w + 16);
+    __builtin_prefetch(sp + 12);
+    if constexpr (HasNrm) __builtin_prefetch(sn + 12);
     float32x4_t c0, c1, c2, c3;
     float w0 = w[0];
     const float* m0 = reinterpret_cast<const float*>(mats + (uint32_t(idx[0]) << 6));
@@ -1125,7 +1118,7 @@ static uint32_t ft_RwSkinMatrixBlend(Ctx* c, uint8_t* base) {
     p = vfmaq_n_f32(p, c1, sp[1]);
     p = vfmaq_n_f32(p, c2, sp[2]);
     rw_store_vec3(reinterpret_cast<float*>(dp), p);
-    if (sn) {
+    if constexpr (HasNrm) {
       float32x4_t nr = vmulq_n_f32(c0, sn[0]);
       nr = vfmaq_n_f32(nr, c1, sn[1]);
       nr = vfmaq_n_f32(nr, c2, sn[2]);
@@ -1134,8 +1127,64 @@ static uint32_t ft_RwSkinMatrixBlend(Ctx* c, uint8_t* base) {
       dn += stride;
     }
   }
+}
+
+static uint32_t ft_RwSkinMatrixBlend(Ctx* c, uint8_t* base) {
+  uint32_t n = ft_arg(c, base, 0);
+  if (!n) return 0;
+  const float* w = reinterpret_cast<const float*>(base + ft_arg(c, base, 1));
+  const uint8_t* idx = base + ft_arg(c, base, 2);
+  const uint8_t* mats = base + ft_arg(c, base, 3);
+  uint32_t dp_p = ft_arg(c, base, 4);
+  uint32_t sp_p = ft_arg(c, base, 5);
+  uint32_t dn_p = ft_arg(c, base, 6);
+  uint32_t sn_p = ft_arg(c, base, 7);
+  uint32_t stride = ft_arg(c, base, 8);
+  const float* sp = reinterpret_cast<const float*>(base + sp_p);
+  uint8_t* dp = base + dp_p;
+  if (sn_p) rw_skin_blend_loop<true>(n, w, idx, mats, sp, dp, reinterpret_cast<const float*>(base + sn_p), base + dn_p, stride);
+  else rw_skin_blend_loop<false>(n, w, idx, mats, sp, dp, nullptr, nullptr, stride);
   return 0;
 }
+
+// Native CMatrix::operator*(CMatrix* out, const CMatrix& a, const CMatrix& b) (gta_sa.exe 0x59be30, cdecl, returns out).
+static uint32_t ft_CMatrixMulMat(Ctx* c, uint8_t* base) {
+  uint32_t out_p = ft_arg(c, base, 0), ap = ft_arg(c, base, 1), bp = ft_arg(c, base, 2);
+  if (out_p < 0x10000 || ap < 0x10000 || bp < 0x10000) return out_p;
+  const float* a = reinterpret_cast<const float*>(base + ap);
+  const float* b = reinterpret_cast<const float*>(base + bp);
+  float32x4_t a0 = vld1q_f32(a + 0), a1 = vld1q_f32(a + 4), a2 = vld1q_f32(a + 8), a3 = vld1q_f32(a + 12);
+  float32x4_t r0 = vmulq_n_f32(a0, b[0]); r0 = vfmaq_n_f32(r0, a1, b[1]);  r0 = vfmaq_n_f32(r0, a2, b[2]);
+  float32x4_t r1 = vmulq_n_f32(a0, b[4]); r1 = vfmaq_n_f32(r1, a1, b[5]);  r1 = vfmaq_n_f32(r1, a2, b[6]);
+  float32x4_t r2 = vmulq_n_f32(a0, b[8]); r2 = vfmaq_n_f32(r2, a1, b[9]);  r2 = vfmaq_n_f32(r2, a2, b[10]);
+  float32x4_t r3 = vfmaq_n_f32(a3, a0, b[12]); r3 = vfmaq_n_f32(r3, a1, b[13]); r3 = vfmaq_n_f32(r3, a2, b[14]);
+  float* out = reinterpret_cast<float*>(base + out_p);
+  vst1_f32(out + 0,  vget_low_f32(r0)); out[2]  = vgetq_lane_f32(r0, 2);
+  vst1_f32(out + 4,  vget_low_f32(r1)); out[6]  = vgetq_lane_f32(r1, 2);
+  vst1_f32(out + 8,  vget_low_f32(r2)); out[10] = vgetq_lane_f32(r2, 2);
+  vst1_f32(out + 12, vget_low_f32(r3)); out[14] = vgetq_lane_f32(r3, 2);
+  uint32_t* uo = reinterpret_cast<uint32_t*>(out);
+  uo[16] = 0; uo[17] = 0;
+  return out_p;
+}
+
+// Native Multiply3x3(CVector* out, const CMatrix& m, const CVector& v) (gta_sa.exe 0x59c790, cdecl, returns out).
+static uint32_t ft_Multiply3x3MatVec(Ctx* c, uint8_t* base) {
+  uint32_t out_p = ft_arg(c, base, 0), mp = ft_arg(c, base, 1), vp = ft_arg(c, base, 2);
+  if (out_p < 0x10000 || mp < 0x10000 || vp < 0x10000) return out_p;
+  const float* m = reinterpret_cast<const float*>(base + mp);
+  const float* v = reinterpret_cast<const float*>(base + vp);
+  float vx = v[0], vy = v[1], vz = v[2];
+  float ox = m[8] * vz + m[4] * vy + m[0] * vx;
+  float oy = m[9] * vz + m[5] * vy + m[1] * vx;
+  float oz = m[10] * vz + m[6] * vy + m[2] * vx;
+  float* out = reinterpret_cast<float*>(base + out_p);
+  out[0] = ox; out[1] = oy; out[2] = oz;
+  return out_p;
+}
+
+API("saif", CMatrixMulMat, 0) { return 0; });
+API("saif", Multiply3x3MatVec, 0) { return 0; });
 
 API("saif", RwSkinRigid, 0) { return 0; });
 API("saif", RwSkinIndexedRigid, 0) { return 0; });
@@ -1299,6 +1348,22 @@ void apply_guest_patches(Runtime& rt) {
       rt.register_fast_thunk(t, ft_CMatrixMulVec, 0);
       m[0] = 0xe9; uint32_t rel = t - (0x59c890 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] CMatrixMulVec intrinsic: bytes differ, not applied\n");
+  }
+  if (!getenv("GTA_NO_INTRINSICS")) {
+    static const uint8_t mulmat_fn[] = {0x83, 0xec, 0x4c, 0x8b, 0x44, 0x24, 0x54, 0x8b, 0x4c, 0x24, 0x58, 0xd9, 0x40, 0x10};
+    uint8_t* mm = rt.g.ptr(0x59be30);
+    if (!memcmp(mm, mulmat_fn, sizeof mulmat_fn)) {
+      uint32_t t = rt.make_thunk("saif", "CMatrixMulMat");
+      rt.register_fast_thunk(t, ft_CMatrixMulMat, 0);
+      mm[0] = 0xe9; uint32_t rel = t - (0x59be30 + 5); memcpy(mm + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] CMatrixMulMat intrinsic: bytes differ, not applied\n");
+    static const uint8_t mul33mv_fn[] = {0x83, 0xec, 0x0c, 0x8b, 0x4c, 0x24, 0x14, 0x8b, 0x44, 0x24, 0x18, 0xd9, 0x41, 0x20};
+    uint8_t* m3 = rt.g.ptr(0x59c790);
+    if (!memcmp(m3, mul33mv_fn, sizeof mul33mv_fn)) {
+      uint32_t t = rt.make_thunk("saif", "Multiply3x3MatVec");
+      rt.register_fast_thunk(t, ft_Multiply3x3MatVec, 0);
+      m3[0] = 0xe9; uint32_t rel = t - (0x59c790 + 5); memcpy(m3 + 1, &rel, 4);
+    } else fprintf(stderr, "[patch] Multiply3x3MatVec intrinsic: bytes differ, not applied\n");
   }
   if (!getenv("GTA_NO_INTRINSICS")) {
     static const uint8_t cmp_fn[] = {0x55, 0x8b, 0xec, 0x57, 0x56, 0x53, 0x8b, 0x75, 0x0c, 0x8b, 0x7d, 0x08, 0xb0, 0xff};   // push ebp; mov ebp,esp; push edi/esi/ebx; mov esi,[ebp+c]; mov edi,[ebp+8]; mov al,ff

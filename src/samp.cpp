@@ -253,6 +253,19 @@ void samp_tick(Runtime& rt) {
           fprintf(stderr, "[samp] unlocked SA-MP R5 100 FPS cap (0x300a1d89: 7d -> eb)\n");
         }
       }
+      // SA-MP R5 also patches gta_sa's 0x53e935 timer hook to jump to 0x300a23e0 (`push 1; call Sleep; jmp 0x561a80`),
+      // forcing a 1 ms nanosleep on every single frame (~7% CPU dead wait on macOS). NOP the Sleep(1) when Frame Limiter is OFF.
+      static bool per_frame_sleep_done = false;
+      if (!per_frame_sleep_done) {
+        uint8_t* s2 = rt.g.ptr(0x300a23e0);
+        if (s2[0] == 0x6a && s2[1] == 0x01 && s2[2] == 0xff && s2[3] == 0x15 &&
+            !memcmp(s2 + 8, "\xba\x80\x1a\x56\x00\xff\xe2", 7)) {
+          memset(s2, 0x90, 8);
+          rt.jit->invalidate();
+          per_frame_sleep_done = true;
+          fprintf(stderr, "[samp] removed SA-MP R5 per-frame Sleep(1) hook (0x300a23e0)\n");
+        }
+      }
       if (!min_ft_done) {
         uint8_t* m = rt.g.ptr(0x53e94a);
         if (m[0] == 0x83 && m[1] == 0xf8 && (m[2] == 0x02 || m[2] == 0x0e) && m[3] == 0x72) {

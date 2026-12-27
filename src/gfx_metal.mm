@@ -364,6 +364,53 @@ static void fetch(uint8_t t, const uint8_t* p, float o[4]) {
   }
 }
 
+template<bool HasNrm, bool HasCol, bool HasUv0, bool HasUv1>
+static inline void convert_3d_neon(
+    uint32_t count, const uint8_t* __restrict vp, uint32_t stride,
+    uint16_t off_p, uint16_t off_n, uint16_t off_c, uint16_t off_u0, uint16_t off_u1,
+    HVtx* __restrict out) {
+  const uint32x4_t zero = vdupq_n_u32(0);
+  const uint32x4_t white = ((uint32x4_t){0xffffffffu, 0, 0, 0});
+  for (uint32_t i = 0; i < count; i++, vp += stride) {
+    __builtin_prefetch(vp + 256);
+    uint32_t p0, p1, p2;
+    memcpy(&p0, vp + off_p, 4); memcpy(&p1, vp + off_p + 4, 4); memcpy(&p2, vp + off_p + 8, 4);
+    uint32x4_t vn = zero;
+    if constexpr (HasNrm) {
+      uint32_t n0, n1, n2;
+      memcpy(&n0, vp + off_n, 4); memcpy(&n1, vp + off_n + 4, 4); memcpy(&n2, vp + off_n + 8, 4);
+      vn = (uint32x4_t){n0, n1, n2, 0};
+    }
+    uint32x4_t vc = white;
+    if constexpr (HasCol) {
+      uint32_t c0;
+      memcpy(&c0, vp + off_c, 4);
+      vc = (uint32x4_t){c0, 0, 0, 0};
+    }
+    uint32x4_t vu = zero;
+    if constexpr (HasUv0 && HasUv1) {
+      uint32_t ua, ub, uc, ud;
+      memcpy(&ua, vp + off_u0, 4); memcpy(&ub, vp + off_u0 + 4, 4);
+      memcpy(&uc, vp + off_u1, 4); memcpy(&ud, vp + off_u1 + 4, 4);
+      vu = (uint32x4_t){ua, ub, uc, ud};
+    } else if constexpr (HasUv0) {
+      uint32_t ua, ub;
+      memcpy(&ua, vp + off_u0, 4); memcpy(&ub, vp + off_u0 + 4, 4);
+      vu = (uint32x4_t){ua, ub, 0, 0};
+    } else if constexpr (HasUv1) {
+      uint32_t uc, ud;
+      memcpy(&uc, vp + off_u1, 4); memcpy(&ud, vp + off_u1 + 4, 4);
+      vu = (uint32x4_t){0, 0, uc, ud};
+    }
+    uint32_t* w = reinterpret_cast<uint32_t*>(&out[i]);
+    vst1q_u32(w + 0,  ((uint32x4_t){p0, p1, p2, 0x3f800000u}));
+    vst1q_u32(w + 4,  vn);
+    vst1q_u32(w + 8,  vc);
+    vst1q_u32(w + 12, vu);
+    vst1q_u32(w + 16, zero);
+  }
+}
+
 // Converts `count` vertices starting at `first` (stream-relative) into HVtx. Attribute-major so the common formats (float3/D3DCOLOR/float2) are plain copies.
 static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const uint32_t* vstr, uint32_t first, uint32_t count, HVtx* out) {
   // Fast specializations for the dominant GTA:SA / RenderWare vertex layouts (zero inner branches).
@@ -507,6 +554,27 @@ static void convert_vertices(const Layout& l, const uint8_t* const* vsrc, const 
   // Common case (float positions/normals, D3DCOLOR, float UVs): one vertex-major pass that writes every field, no clearing pass.
   if (pos_ok && (l.nrm.type == 255 || nrm_ok) && simple(l.col, true) && simple(l.spec, true) &&
       simple(l.uv[0], false) && simple(l.uv[1], false) && simple(l.uv[2], false) && simple(l.uv[3], false)) {
+    if (l.pos.stream == 0 && (l.nrm.type == 255 || l.nrm.stream == 0) &&
+        (l.col.type == 255 || l.col.stream == 0) && l.spec.type == 255 &&
+        (l.uv[0].type == 255 || l.uv[0].stream == 0) && (l.uv[1].type == 255 || l.uv[1].stream == 0) &&
+        l.uv[2].type == 255 && l.uv[3].type == 255) {
+      const uint8_t* vp = vsrc[0] + size_t(first) * vstr[0];
+      uint32_t st = vstr[0];
+      unsigned key = (l.nrm.type != 255 ? 8 : 0) | (l.col.type != 255 ? 4 : 0) |
+                     (l.uv[0].type != 255 ? 2 : 0) | (l.uv[1].type != 255 ? 1 : 0);
+      switch (key) {
+#define C3D(K, N, C, U0, U1) case K: convert_3d_neon<N, C, U0, U1>(count, vp, st, l.pos.off, l.nrm.off, l.col.off, l.uv[0].off, l.uv[1].off, out); return;
+        C3D(0,  false, false, false, false) C3D(1,  false, false, false, true)
+        C3D(2,  false, false, true,  false) C3D(3,  false, false, true,  true)
+        C3D(4,  false, true,  false, false) C3D(5,  false, true,  false, true)
+        C3D(6,  false, true,  true,  false) C3D(7,  false, true,  true,  true)
+        C3D(8,  true,  false, false, false) C3D(9,  true,  false, false, true)
+        C3D(10, true,  false, true,  false) C3D(11, true,  false, true,  true)
+        C3D(12, true,  true,  false, false) C3D(13, true,  true,  false, true)
+        C3D(14, true,  true,  true,  false) C3D(15, true,  true,  true,  true)
+#undef C3D
+      }
+    }
     struct Cur { const uint8_t* p; uint32_t st; bool on; };
     auto cur = [&](const Elem& e) { return e.type == 255 ? Cur{nullptr, 0, false} : Cur{vsrc[e.stream] + size_t(first) * vstr[e.stream] + e.off, vstr[e.stream], true}; };
     Cur pp = cur(l.pos), np = cur(l.nrm), cp = cur(l.col), sp = cur(l.spec), up[4] = {cur(l.uv[0]), cur(l.uv[1]), cur(l.uv[2]), cur(l.uv[3])};

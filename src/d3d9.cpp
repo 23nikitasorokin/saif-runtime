@@ -504,6 +504,9 @@ static uint32_t ft_DrawIndexedPrimitiveUP(Ctx* c, uint8_t* base) {
   return 0;
 }
 
+static uint32_t ft_BufLock(Ctx* c, uint8_t* base);
+static uint32_t ft_BufUnlock(Ctx* c, uint8_t* base);
+
 D3D(CreateDevice, 6) {
   g_d3d_rt = &rt;
   uint32_t pp = rt.arg(5);
@@ -545,6 +548,10 @@ D3D(CreateDevice, 6) {
   rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::DrawIndexedPrimitive",   ft_DrawIndexedPrimitive,   28);
   rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::DrawPrimitiveUP",        ft_DrawPrimitiveUP,        20);
   rt.register_fast_thunk_by_name("d3d9!IDirect3DDevice9::DrawIndexedPrimitiveUP", ft_DrawIndexedPrimitiveUP, 36);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DVertexBuffer9::Lock",              ft_BufLock,                20);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DVertexBuffer9::Unlock",            ft_BufUnlock,               4);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DIndexBuffer9::Lock",               ft_BufLock,                20);
+  rt.register_fast_thunk_by_name("d3d9!IDirect3DIndexBuffer9::Unlock",             ft_BufUnlock,               4);
   rt.g.at<uint32_t>(rt.arg(6)) = g_device;
   return 0;
 });
@@ -719,6 +726,35 @@ COM_METHOD("d3d9", IDirect3DVertexBuffer9, Lock, 4) { return buf_lock(rt); });
 COM_METHOD("d3d9", IDirect3DVertexBuffer9, Unlock, 0) { return buf_unlock(rt); });
 COM_METHOD("d3d9", IDirect3DIndexBuffer9, Lock, 4) { return buf_lock(rt); });
 COM_METHOD("d3d9", IDirect3DIndexBuffer9, Unlock, 0) { return buf_unlock(rt); });
+
+static uint32_t ft_BufLock(Ctx* c, uint8_t* base) {
+  uint32_t bid = d3d_ft_obj(base, d3d_ft_arg(c, base, 0));
+  D3DObj& o = objs()[bid];
+  if (__builtin_expect(heap_guard_on(), 0) && o.data && !g_d3d_rt->g.heap_next_ok(o.data))
+    heap_guard_report(*g_d3d_rt, "Lock", bid);
+  uint32_t off = d3d_ft_arg(c, base, 1), size = d3d_ft_arg(c, base, 2), ppb = d3d_ft_arg(c, base, 3), flags = d3d_ft_arg(c, base, 4);
+  uint32_t ptr = o.data + off;
+  memcpy(base + ppb, &ptr, 4);
+  o.ro_lock = (flags & 0x10) != 0;
+  o.lock_lo = std::min(off, o.size);
+  o.lock_hi = (size == 0 || off + size > o.size) ? o.size : off + size;
+  if (flags & 0x3000) o.dyn_locks++;
+  return 0;
+}
+
+static uint32_t ft_BufUnlock(Ctx* c, uint8_t* base) {
+  uint32_t bid = d3d_ft_obj(base, d3d_ft_arg(c, base, 0));
+  D3DObj& o = objs()[bid];
+  if (__builtin_expect(heap_guard_on(), 0) && o.data && !g_d3d_rt->g.heap_next_ok(o.data))
+    heap_guard_report(*g_d3d_rt, "Unlock", bid);
+  if (o.ro_lock) return 0;
+  o.version++; o.dirty = true;
+  if (!o.dyn_locks) {
+    o.lock_log.push_back({o.version, o.lock_lo, o.lock_hi});
+    if (o.lock_log.size() > 256) { o.log_floor = o.lock_log[127].ver; o.lock_log.erase(o.lock_log.begin(), o.lock_log.begin() + 128); }
+  }
+  return 0;
+}
 COM_METHOD("d3d9", IDirect3DVertexBuffer9, GetDesc, 1) {
   D3DObj& o = objs()[com_user0(rt, rt.arg(0))]; uint32_t p = rt.arg(1);
   rt.g.at<uint32_t>(p) = 100; rt.g.at<uint32_t>(p + 4) = 3; rt.g.at<uint32_t>(p + 8) = o.usage; rt.g.at<uint32_t>(p + 12) = o.pool;

@@ -839,7 +839,7 @@ struct MetalGfx : Gfx {
     MTLViewport vp{}; MTLScissorRect sc{};
     HDrawVU vu; HSceneVU svu; HFU fu;
     uint64_t vu_gen = 0, svu_gen = 0, fu_gen = 0, rs_gen = 0, pso_fu_gen = 0, pso_rs_gen = 0, smp_ss_gen = 0; bool vu_xform = false, rs_xform = false; uint32_t svu_w = 0, svu_h = 0; uint8_t fu_has_mask = 0, pso_has_mask = 0;
-    id<MTLBuffer> vbuf = nil; size_t voff = ~size_t(0);
+    id<MTLBuffer> vbuf = nil, vbuf1 = nil; size_t voff = ~size_t(0), voff1 = ~size_t(0);
     id<MTLTexture> tex[4] = {nil, nil, nil, nil};
     uint64_t smp_gen[4] = {};
     uint64_t vu_sent = 0, vu_skip = 0, svu_sent = 0, svu_skip = 0, merge_ok = 0, draw_idx_total = 0;
@@ -896,15 +896,18 @@ struct MetalGfx : Gfx {
   id<MTLBuffer> fan_ib = nil;
   id<MTLBuffer> raw_const_buf = nil;
   struct RawLayoutKey {
-    uint16_t stride, pos_off, nrm_off, col_off, spec_off, uv0_off, uv1_off;
-    uint8_t flags;   // bit0 nrm, bit1 col, bit2 spec, bit3 uv0, bit4 uv1
+    uint16_t stride, stride1, pos_off, nrm_off, col_off, spec_off, uv0_off, uv1_off;
+    uint8_t flags;   // bit0 nrm, bit1 col, bit2 spec, bit3 uv0, bit4 uv1, bit5 xf, bit6 two_stream
+    uint8_t s1_mask; // bit0 nrm, bit1 col, bit2 spec, bit3 uv0, bit4 uv1 on stream 1 (buffer(4))
+    uint16_t pad = 0;
     bool operator==(const RawLayoutKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
   };
   struct RawLayoutHash {
     size_t operator()(const RawLayoutKey& k) const {
-      uint64_t a = 0, b = 0;
-      memcpy(&a, &k, 8); memcpy(&b, (const uint8_t*)&k + 8, 8);
-      return size_t((a * 1099511628211ull) ^ (b * 1469598103934665603ull));
+      static_assert(sizeof(RawLayoutKey) == 20);
+      uint64_t a = 0, b = 0; uint32_t c = 0;
+      memcpy(&a, &k, 8); memcpy(&b, (const uint8_t*)&k + 8, 8); memcpy(&c, (const uint8_t*)&k + 16, 4);
+      return size_t((a * 1099511628211ull) ^ (b * 1469598103934665603ull) ^ (uint64_t(c) * 0x9e3779b97f4a7c15ull));
     }
   };
   std::unordered_map<RawLayoutKey, uint16_t, RawLayoutHash> raw_lids;
@@ -1462,20 +1465,24 @@ struct MetalGfx : Gfx {
     MTLVertexDescriptor* vd = [MTLVertexDescriptor vertexDescriptor];
     vd.layouts[0].stride = rk.stride;
     vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    if (rk.flags & 64) {
+      vd.layouts[4].stride = rk.stride1;
+      vd.layouts[4].stepFunction = MTLVertexStepFunctionPerVertex;
+    }
     vd.layouts[3].stride = 32;
     vd.layouts[3].stepFunction = MTLVertexStepFunctionConstant;
     vd.layouts[3].stepRate = 0;
-    auto set_attr = [&](int idx, bool present, MTLVertexFormat fmt, NSUInteger off, MTLVertexFormat def_fmt, NSUInteger def_off) {
+    auto set_attr = [&](int idx, bool present, bool s1, MTLVertexFormat fmt, NSUInteger off, MTLVertexFormat def_fmt, NSUInteger def_off) {
       vd.attributes[idx].format = present ? fmt : def_fmt;
       vd.attributes[idx].offset = present ? off : def_off;
-      vd.attributes[idx].bufferIndex = present ? 0 : 3;
+      vd.attributes[idx].bufferIndex = present ? (s1 ? 4 : 0) : 3;
     };
-    set_attr(0, true,              (rk.flags & 32) ? MTLVertexFormatFloat4 : MTLVertexFormatFloat3, rk.pos_off, MTLVertexFormatFloat3, 0);
-    set_attr(1, !(rk.flags & 32) && (rk.flags & 1)!=0, MTLVertexFormatFloat3, rk.nrm_off, MTLVertexFormatFloat3, 0);
-    set_attr(2, (rk.flags & 2)!=0, MTLVertexFormatUChar4Normalized_BGRA,   rk.col_off,  MTLVertexFormatFloat4, 16);
-    set_attr(3, (rk.flags & 4)!=0, MTLVertexFormatUChar4Normalized_BGRA,   rk.spec_off, MTLVertexFormatFloat4, 0);
-    set_attr(4, (rk.flags & 8)!=0, MTLVertexFormatFloat2,                  rk.uv0_off,  MTLVertexFormatFloat2, 0);
-    set_attr(5, (rk.flags &16)!=0, MTLVertexFormatFloat2,                  rk.uv1_off,  MTLVertexFormatFloat2, 0);
+    set_attr(0, true,              false, (rk.flags & 32) ? MTLVertexFormatFloat4 : MTLVertexFormatFloat3, rk.pos_off, MTLVertexFormatFloat3, 0);
+    set_attr(1, !(rk.flags & 32) && (rk.flags & 1)!=0, (rk.s1_mask & 1)!=0, MTLVertexFormatFloat3, rk.nrm_off, MTLVertexFormatFloat3, 0);
+    set_attr(2, (rk.flags & 2)!=0, (rk.s1_mask & 2)!=0, MTLVertexFormatUChar4Normalized_BGRA,   rk.col_off,  MTLVertexFormatFloat4, 16);
+    set_attr(3, (rk.flags & 4)!=0, (rk.s1_mask & 4)!=0, MTLVertexFormatUChar4Normalized_BGRA,   rk.spec_off, MTLVertexFormatFloat4, 0);
+    set_attr(4, (rk.flags & 8)!=0, (rk.s1_mask & 8)!=0, MTLVertexFormatFloat2,                  rk.uv0_off,  MTLVertexFormatFloat2, 0);
+    set_attr(5, (rk.flags &16)!=0, (rk.s1_mask &16)!=0, MTLVertexFormatFloat2,                  rk.uv1_off,  MTLVertexFormatFloat2, 0);
     pd.vertexDescriptor = vd;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
@@ -2071,7 +2078,7 @@ struct MetalGfx : Gfx {
     const D3DObj* ib = (dc.indexed && !dc.up_indices) ? &d3d_obj(st.index_buffer) : nullptr;
     const bool ib32 = dc.up_indices ? dc.up_index32 : (ib && ib->format == F_INDEX32);
 
-    __unsafe_unretained id<MTLBuffer> vbuf = nil, ibuf = nil; size_t voff = 0, ioff = 0;
+    __unsafe_unretained id<MTLBuffer> vbuf = nil, vbuf1 = nil, ibuf = nil; size_t voff = 0, voff1 = 0, ioff = 0;
     bool indexed_draw = false, idx32 = ib32; uint32_t draw_count = icount; int32_t base_vtx = 0;
 
     // Static path: vertex buffers are converted once into a cached HVtx array and updated per locked range; the guest index buffer is mirrored
@@ -2079,11 +2086,22 @@ struct MetalGfx : Gfx {
     const bool fan_fast = fan && !dc.indexed && n <= kFanMaxPrims && fan_ib != nil;
     static const bool no_raw_ff = getenv("GTA_NO_RAW_FF") != nullptr;
     const bool single_stream = (used != 0 && (used & (used - 1)) == 0);
+    const bool two_stream = (!dc.up_vertices && used == 3u && l.pos.stream == 0 && !l.transformed);
     const uint32_t s0 = single_stream ? __builtin_ctz(used) : 0;
-    const uint32_t raw_str = single_stream ? vstr[s0] : 0;
-    const uint32_t raw_soff = (!dc.up_vertices && single_stream) ? st.streams[s0].offset : 0;
-    const bool raw_ff = !no_raw_ff && raw_const_buf && !st.ps && single_stream &&
+    const uint32_t raw_str = (single_stream || two_stream) ? vstr[s0] : 0;
+    const uint32_t raw_str1 = two_stream ? vstr[1] : 0;
+    const uint32_t raw_soff = (!dc.up_vertices && (single_stream || two_stream)) ? st.streams[s0].offset : 0;
+    const uint32_t raw_soff1 = two_stream ? st.streams[1].offset : 0;
+    const bool attr_streams_ok = single_stream || (two_stream &&
+      (l.nrm.type == 255 || l.nrm.stream <= 1) &&
+      (l.col.type == 255 || l.col.stream <= 1) &&
+      (l.spec.type == 255 || l.spec.stream <= 1) &&
+      (l.uv[0].type == 255 || l.uv[0].stream <= 1) &&
+      (l.uv[1].type == 255 || l.uv[1].stream <= 1));
+    const bool raw_ff = !no_raw_ff && raw_const_buf && !st.ps && attr_streams_ok &&
+      (single_stream || two_stream) &&
       raw_str > 0 && raw_str <= 256 && (raw_str & 3) == 0 && (raw_soff & 3) == 0 &&
+      (!two_stream || (raw_str1 > 0 && raw_str1 <= 256 && (raw_str1 & 3) == 0 && (raw_soff1 & 3) == 0)) &&
       (l.transformed ? (l.pos.type == 3) : (l.pos.type == 2 || l.pos.type == 3)) && (l.pos.off & 3) == 0 &&
       (l.nrm.type == 255 || ((l.nrm.type == 2 || l.nrm.type == 3) && (l.nrm.off & 3) == 0)) &&
       (l.col.type == 255 || (l.col.type == 4 && (l.col.off & 3) == 0)) &&
@@ -2095,13 +2113,15 @@ struct MetalGfx : Gfx {
     uint16_t raw_lid = 0;
     if (raw_ff) {
       rk.stride = uint16_t(raw_str);
+      rk.stride1 = uint16_t(raw_str1);
       rk.pos_off = l.pos.off;
       if (l.transformed) rk.flags |= 32;
-      if (!l.transformed && l.nrm.type != 255) { rk.flags |= 1; rk.nrm_off = l.nrm.off; }
-      if (l.col.type != 255) { rk.flags |= 2; rk.col_off = l.col.off; }
-      if (l.spec.type != 255) { rk.flags |= 4; rk.spec_off = l.spec.off; }
-      if (l.uv[0].type != 255) { rk.flags |= 8; rk.uv0_off = l.uv[0].off; }
-      if (l.uv[1].type != 255) { rk.flags |= 16; rk.uv1_off = l.uv[1].off; }
+      if (two_stream) rk.flags |= 64;
+      if (!l.transformed && l.nrm.type != 255) { rk.flags |= 1; rk.nrm_off = l.nrm.off; if (two_stream && l.nrm.stream == 1) rk.s1_mask |= 1; }
+      if (l.col.type != 255)   { rk.flags |= 2;  rk.col_off  = l.col.off;   if (two_stream && l.col.stream == 1)   rk.s1_mask |= 2; }
+      if (l.spec.type != 255)  { rk.flags |= 4;  rk.spec_off = l.spec.off;  if (two_stream && l.spec.stream == 1)  rk.s1_mask |= 4; }
+      if (l.uv[0].type != 255) { rk.flags |= 8;  rk.uv0_off  = l.uv[0].off; if (two_stream && l.uv[0].stream == 1) rk.s1_mask |= 8; }
+      if (l.uv[1].type != 255) { rk.flags |= 16; rk.uv1_off  = l.uv[1].off; if (two_stream && l.uv[1].stream == 1) rk.s1_mask |= 16; }
       raw_lid = intern_raw_layout(rk);
     }
     bool stat = !dc.up_vertices && (!fan || fan_fast) && dc.base_vertex >= 0;
@@ -2113,9 +2133,11 @@ struct MetalGfx : Gfx {
     if (stat && raw_ff) {
       uint32_t vbid = st.streams[s0].vb;
       id<MTLBuffer> rb = raw_buffer_vec(rt, raw_ff_vb, vbid);
+      id<MTLBuffer> rb1 = two_stream ? raw_buffer_vec(rt, raw_ff_vb, st.streams[1].vb) : nil;
+      uint32_t max_vcnt = two_stream ? std::min(vcnt[0], vcnt[1]) : vcnt[s0];
       bool ok;
-      if (dc.indexed) ok = dc.num_verts > 0 && uint64_t(dc.base_vertex) + dc.min_index + dc.num_verts <= vcnt[s0];
-      else ok = uint64_t(dc.base_vertex) + icount <= vcnt[s0];
+      if (dc.indexed) ok = dc.num_verts > 0 && uint64_t(dc.base_vertex) + dc.min_index + dc.num_verts <= max_vcnt;
+      else ok = uint64_t(dc.base_vertex) + icount <= max_vcnt;
       if (ok && ib) {
         if (st.index_buffer >= icache.size()) icache.resize(size_t(st.index_buffer) + 1);
         IEntry& ie = icache[st.index_buffer];
@@ -2149,8 +2171,9 @@ struct MetalGfx : Gfx {
       }
       if (ok) {
         vbuf = rb;
-        if (fan_fast) { ibuf = fan_ib; ioff = 0; idx32 = false; indexed_draw = true; draw_count = n * 3; base_vtx = int32_t(dc.base_vertex); voff = raw_soff; }
-        else { indexed_draw = dc.indexed; voff = raw_soff + (dc.indexed ? size_t(dc.base_vertex) * raw_str : 0); }
+        if (two_stream) vbuf1 = rb1;
+        if (fan_fast) { ibuf = fan_ib; ioff = 0; idx32 = false; indexed_draw = true; draw_count = n * 3; base_vtx = int32_t(dc.base_vertex); voff = raw_soff; voff1 = raw_soff1; }
+        else { indexed_draw = dc.indexed; voff = raw_soff + (dc.indexed ? size_t(dc.base_vertex) * raw_str : 0); voff1 = raw_soff1 + (dc.indexed ? size_t(dc.base_vertex) * raw_str1 : 0); }
       } else { stat = false; sf[5]++; if (!dc.indexed) sf[6]++; }
     } else if (stat) {
       uint64_t key = last_lhash;
@@ -2284,6 +2307,13 @@ struct MetalGfx : Gfx {
         uint8_t* outp = ring_alloc_fast(bytes, &vbuf_raw, &voff);
         vbuf = (__bridge id<MTLBuffer>)vbuf_raw;
         memcpy(outp, vsrc[s0] + size_t(lo) * raw_str, bytes);
+        if (two_stream) {
+          void* vbuf1_raw = nullptr;
+          size_t bytes1 = size_t(nvert) * raw_str1;
+          uint8_t* outp1 = ring_alloc_fast(bytes1, &vbuf1_raw, &voff1);
+          vbuf1 = (__bridge id<MTLBuffer>)vbuf1_raw;
+          memcpy(outp1, vsrc[1] + size_t(lo) * raw_str1, bytes1);
+        }
       } else {
         HVtx* outv = (HVtx*)ring_alloc_fast(size_t(nvert) * sizeof(HVtx), &vbuf_raw, &voff);
         vbuf = (__bridge id<MTLBuffer>)vbuf_raw;
@@ -2370,6 +2400,10 @@ struct MetalGfx : Gfx {
       }
       if (vbuf == C.vbuf) { if (voff != C.voff) { C.voff = voff; eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), voff, 0); } }
       else { C.vbuf = vbuf; C.voff = voff; eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), vbuf, voff, 0); }
+      if (two_stream) {
+        if (vbuf1 == C.vbuf1) { if (voff1 != C.voff1) { C.voff1 = voff1; eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), voff1, 4); } }
+        else { C.vbuf1 = vbuf1; C.voff1 = voff1; eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), vbuf1, voff1, 4); }
+      }
       if (st.ps) { bind_ps(rt, e, st, get_prog(st.ps), false); C.have_fu = false; }
       else {
         if (!C.have_fu || C.fu_gen != st.fu_gen || C.fu_has_mask != has_mask) {

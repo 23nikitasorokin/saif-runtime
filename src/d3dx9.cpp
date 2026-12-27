@@ -136,6 +136,27 @@ API("d3dx9_25", D3DXQuaternionMultiply, 3) {
   t[3] = b[3]*a[3] - b[0]*a[0] - b[1]*a[1] - b[2]*a[2];
   memcpy(fp(rt, rt.arg(0)), t, 16); return rt.arg(0);
 });
+static inline uint32_t d3dx_ft_arg(const Ctx* c, const uint8_t* base, int n) {
+  uint32_t v; memcpy(&v, base + uint32_t(c->r[4] + 4 + 4 * n), 4); return v;
+}
+static uint32_t ft_D3DXQuaternionSlerp(Ctx* c, uint8_t* base) {
+  uint32_t outp = d3dx_ft_arg(c, base, 0), ap = d3dx_ft_arg(c, base, 1), bp = d3dx_ft_arg(c, base, 2), tb = d3dx_ft_arg(c, base, 3);
+  const float* a = reinterpret_cast<const float*>(base + ap);
+  const float* b0 = reinterpret_cast<const float*>(base + bp);
+  float t = F(tb), b[4], r[4];
+  float dot = a[0]*b0[0] + a[1]*b0[1] + a[2]*b0[2] + a[3]*b0[3], sign = dot < 0 ? -1.f : 1.f;
+  for (int i = 0; i < 4; i++) b[i] = b0[i] * sign;
+  dot *= sign;
+  float k0, k1;
+  if (dot > 0.9995f) { k0 = 1 - t; k1 = t; }
+  else { float th = acosf(dot), s = sinf(th); k0 = sinf((1 - t) * th) / s; k1 = sinf(t * th) / s; }
+  for (int i = 0; i < 4; i++) r[i] = a[i] * k0 + b[i] * k1;
+  memcpy(base + outp, r, 16);
+  return outp;
+}
+void register_fast_thunks_d3dx9(Runtime& rt) {
+  rt.register_fast_thunk_by_name("d3dx9_25!D3DXQuaternionSlerp", ft_D3DXQuaternionSlerp, 16);
+}
 API("d3dx9_25", D3DXQuaternionSlerp, 4) {
   const float* a = fp(rt, rt.arg(1)); const float* b0 = fp(rt, rt.arg(2)); float t = F(rt.arg(3)), b[4], r[4];
   float dot = a[0]*b0[0] + a[1]*b0[1] + a[2]*b0[2] + a[3]*b0[3], sign = dot < 0 ? -1.f : 1.f;

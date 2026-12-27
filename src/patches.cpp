@@ -55,6 +55,43 @@ API("saif", EdgeToggle, -1) {
 });
 
 // ---- Direct fast-thunk leaf functions (invoked straight from JIT via blr, zero on_thunk/Jit::run overhead) ----
+static uint32_t ft_EdgeToggle(Ctx* c, uint8_t* base) {
+  uint32_t arr = c->r[1], cnt_p = c->r[2];
+  uint16_t a = uint16_t(c->r[7]), b;
+  memcpy(&b, base + uint32_t(c->r[4] + 4), 2);
+  if (!arr || cnt_p < 0x10000) return 0;
+  uint16_t* cnt = reinterpret_cast<uint16_t*>(base + cnt_p);
+  uint32_t* p = reinterpret_cast<uint32_t*>(base + arr);
+  uint32_t n = *cnt;
+  uint32_t k1 = uint32_t(a) | (uint32_t(b) << 16);
+  uint32_t k2 = uint32_t(b) | (uint32_t(a) << 16);
+  uint32_t i = 0;
+  uint32x4_t vk1 = vdupq_n_u32(k1), vk2 = vdupq_n_u32(k2);
+  for (; i + 4 <= n; i += 4) {
+    uint32x4_t v = vld1q_u32(p + i);
+    uint32x4_t m = vorrq_u32(vceqq_u32(v, vk1), vceqq_u32(v, vk2));
+    if (vmaxvq_u32(m)) {
+      for (uint32_t j = 0; j < 4; j++) {
+        uint32_t idx = i + j;
+        if (p[idx] == k1 || p[idx] == k2) {
+          if (n > 1) p[idx] = p[n - 1];
+          (*cnt)--;
+          return idx;
+        }
+      }
+    }
+  }
+  for (; i < n; i++) {
+    if (p[i] == k1 || p[i] == k2) {
+      if (n > 1) p[i] = p[n - 1];
+      (*cnt)--;
+      return i;
+    }
+  }
+  p[n] = k1;
+  (*cnt)++;
+  return n;
+}
 static inline uint32_t ft_arg(const Ctx* c, const uint8_t* base, int n) {
   uint32_t v; memcpy(&v, base + uint32_t(c->r[4] + 4 + 4 * n), 4); return v;
 }
@@ -1340,6 +1377,7 @@ void apply_guest_patches(Runtime& rt) {
     uint8_t* m = rt.g.ptr(0x70fa70);
     if (!memcmp(m, edge_fn, sizeof edge_fn)) {
       uint32_t t = rt.make_thunk("saif", "EdgeToggle");
+      rt.register_fast_thunk(t, ft_EdgeToggle, 0, true);
       m[0] = 0xe9; uint32_t rel = t - (0x70fa70 + 5); memcpy(m + 1, &rel, 4);
     } else fprintf(stderr, "[patch] edge toggle intrinsic: bytes differ, not applied\n");
   }

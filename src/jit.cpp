@@ -483,8 +483,9 @@ struct Tr {
         auto ft = no_fast ? j.rt_.fast_thunks.end() : j.rt_.fast_thunks.find(t->target);
         if (ft != j.rt_.fast_thunks.end() && ft->second.fn) {
           // Direct leaf call: bypasses exit_stub_/Jit::run/on_thunk/std::function completely.
-          // AAPCS64 preserves callee-saved x19..x28 across blr; registered fast_thunks only touch r[0,1,4,5] (eax,ecx,esp,ebp) and never read nzcv.
+          // AAPCS64 preserves callee-saved x19..x28 across blr; default fast_thunks only touch r[0,1,4,5], save_all also stores edx/ebx/esi/edi.
           a.stp_w(19, 20, XCTX, 0); a.stp_w(23, 24, XCTX, 16);
+          if (ft->second.save_all) { a.stp_w(21, 22, XCTX, 8); a.stp_w(25, 26, XCTX, 24); }
           a.mov_r(0, XCTX, true);
           a.mov_r(1, XB, true);
           a.mov_imm64(16, uint64_t(uintptr_t(ft->second.fn)));
@@ -2122,8 +2123,9 @@ void Jit::install_fast_thunk(uint32_t addr, const FastThunk& ft) {
   uint8_t* code = fast_cache_ + fast_used_;
   write_begin();
   A64 a; a.reset(code, 256);
-  // AAPCS64 preserves callee-saved x19..x28 across blr; registered fast_thunks only touch r[0,1,4,5] (eax,ecx,esp,ebp) and never read nzcv.
+  // AAPCS64 preserves callee-saved x19..x28 across blr; default fast_thunks only touch r[0,1,4,5], save_all also stores edx/ebx/esi/edi.
   a.stp_w(19, 20, XCTX, 0); a.stp_w(23, 24, XCTX, 16);
+  if (ft.save_all) { a.stp_w(21, 22, XCTX, 8); a.stp_w(25, 26, XCTX, 24); }
   a.mov_r(0, XCTX, true);
   a.mov_r(1, XB, true);
   a.mov_imm64(16, uint64_t(uintptr_t(ft.fn)));

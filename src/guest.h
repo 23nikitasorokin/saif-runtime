@@ -81,7 +81,7 @@ struct Thread {
 struct Runtime;
 class Jit;
 using FastThunkFn = uint32_t (*)(Ctx*, uint8_t* guest_base);
-struct FastThunk { FastThunkFn fn = nullptr; uint32_t pop = 0; };
+struct FastThunk { FastThunkFn fn = nullptr; uint32_t pop = 0; bool save_all = false; };
 struct ApiDef {
   std::string name;
   int nargs = 0;                              // >=0 stdcall (callee pops), <0 cdecl
@@ -99,8 +99,9 @@ struct Runtime {
   std::map<uint32_t, ApiDef> thunks;
   std::vector<ApiDef*> thunk_fast_;   // thunk index ((addr - kThunkBase) / 16) -> its ApiDef (map nodes are stable); filled lazily by on_thunk
   std::unordered_map<uint32_t, FastThunk> fast_thunks;   // direct JIT->C++ leaf thunks (skip Jit::run/on_thunk completely)
-  void register_fast_thunk(uint32_t addr, FastThunkFn fn, uint32_t pop_bytes);
-  void register_fast_thunk_by_name(const char* name, FastThunkFn fn, uint32_t pop_bytes);
+  std::unordered_map<std::string, FastThunk> pending_fast_thunks_;
+  void register_fast_thunk(uint32_t addr, FastThunkFn fn, uint32_t pop_bytes, bool save_all = false);
+  void register_fast_thunk_by_name(const char* name, FastThunkFn fn, uint32_t pop_bytes, bool save_all = false);
   std::vector<std::unique_ptr<Thread>> threads;
   Thread* cur = nullptr;
   bool exiting = false;
@@ -125,6 +126,7 @@ struct Runtime {
   uint32_t arg(int n) { return g.at<uint32_t>(cpu().esp() + 4 + 4 * n); }
   std::string str(uint32_t a) { return a ? g.cstr(a) : std::string(); }
   void maybe_yield();                           // yield if other threads may be starving (call from polling APIs)
+  void maybe_yield_fast(Ctx* c, uint64_t now);  // fast-thunk variant: expires c->budget on next back-edge
   void yield();                                 // stop the current slice
   // From a stdcall API handler: finish the API by calling a guest function whose result becomes the API's result.
   void tail_call(uint32_t fn, std::initializer_list<uint32_t> args);

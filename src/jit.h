@@ -94,7 +94,13 @@ class Jit {
   std::vector<std::pair<uint32_t, uint32_t>> inval_;   // pending [lo, hi) guest ranges
   std::vector<std::pair<uint32_t, uint32_t>> again_;   // ranges to invalidate a second time at the next slice (a block may be translated between the VirtualProtect and the client's write)
   std::set<std::pair<uint32_t, uint32_t>> watch_;   // small ranges (<=256 bytes) the guest patched via VirtualProtect/FlushInstructionCache: blocks overlapping them check their bytes on entry
-  bool watched(uint32_t addr, uint32_t len) const { for (auto it = watch_.lower_bound({addr >= 256 ? addr - 256 : 0, 0}); it != watch_.end() && it->first <= addr; ++it) if (addr + len <= it->second) return true; return false; }
+  mutable uint32_t last_w_lo_ = 0, last_w_hi_ = 0;   // 1-slot cache for hot per-ped VirtualProtect sites (e.g. 0x5e92f4)
+  bool watched(uint32_t addr, uint32_t len) const {
+    if (last_w_hi_ && addr >= last_w_lo_ && addr + len <= last_w_hi_) return true;
+    for (auto it = watch_.lower_bound({addr >= 256 ? addr - 256 : 0, 0}); it != watch_.end() && it->first <= addr; ++it)
+      if (addr + len <= it->second) { last_w_lo_ = it->first; last_w_hi_ = it->second; return true; }
+    return false;
+  }
   std::unordered_map<uint32_t, std::vector<Block*>> variants_;   // eip -> every live translation of it (one per distinct content of the watched bytes)
   std::unordered_map<uint32_t, std::vector<Block*>> buckets_;    // guest address >> 8 -> blocks whose code or liveness lookahead touches it
   void pick_variant(uint32_t eip);

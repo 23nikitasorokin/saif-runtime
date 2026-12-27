@@ -47,20 +47,22 @@ uint32_t Runtime::make_thunk(const std::string& dll, const std::string& name) {
   def.name = key;
   thunks[a] = def;
   g.at<uint8_t>(a) = 0xc3;
+  auto pft = pending_fast_thunks_.find(key);
+  if (pft != pending_fast_thunks_.end()) register_fast_thunk(a, pft->second.fn, pft->second.pop, pft->second.save_all);
   return a;
 }
 
-void Runtime::register_fast_thunk(uint32_t addr, FastThunkFn fn, uint32_t pop_bytes) {
-  FastThunk ft{fn, pop_bytes};
+void Runtime::register_fast_thunk(uint32_t addr, FastThunkFn fn, uint32_t pop_bytes, bool save_all) {
+  FastThunk ft{fn, pop_bytes, save_all};
   fast_thunks[addr] = ft;
   if (jit) jit->install_fast_thunk(addr, ft);
 }
 
-void Runtime::register_fast_thunk_by_name(const char* name, FastThunkFn fn, uint32_t pop_bytes) {
+void Runtime::register_fast_thunk_by_name(const char* name, FastThunkFn fn, uint32_t pop_bytes, bool save_all) {
+  pending_fast_thunks_[name] = FastThunk{fn, pop_bytes, save_all};
   for (auto& [a, def] : thunks) {
     if (def.name == name) {
-      register_fast_thunk(a, fn, pop_bytes);
-      return;
+      register_fast_thunk(a, fn, pop_bytes, save_all);
     }
   }
 }
@@ -120,7 +122,16 @@ bool mods_setup(Runtime&, std::string& err);    // mods.cpp
 void guest_dlls_prestart(Runtime&, Thread& main);   // dll_loader.cpp
 void samp_tick(Runtime&);                           // samp.cpp
 
+void register_fast_thunks_kernel(Runtime&);
+void register_fast_thunks_d3dx9(Runtime&);
+void register_fast_thunks_dsound(Runtime&);
+Runtime* g_runtime_instance = nullptr;
+
 bool Runtime::boot(std::string& err) {
+  g_runtime_instance = this;
+  register_fast_thunks_kernel(*this);
+  register_fast_thunks_d3dx9(*this);
+  register_fast_thunks_dsound(*this);
   if (!pe.load(game_dir + "/gta_sa.exe", err)) return false;
   g.map(pe.image_base, pe.size_of_image);
   g.map(kThunkBase, kThunkSize);
@@ -227,6 +238,10 @@ void Runtime::maybe_yield() {
   if (threads.size() < 3) return;  // main + helper only
   uint64_t t = now_ms();
   if (t - last_switch_ms_ >= 2) { last_switch_ms_ = t; want_yield_ = true; }
+}
+void Runtime::maybe_yield_fast(Ctx* c, uint64_t t) {
+  if (threads.size() < 3) return;
+  if (t - last_switch_ms_ >= 2) { last_switch_ms_ = t; want_yield_ = true; c->budget = -1; }
 }
 
 void Runtime::block_until(std::function<bool()> pred, int64_t timeout_ms) {

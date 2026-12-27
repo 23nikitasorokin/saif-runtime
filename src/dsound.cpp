@@ -517,6 +517,48 @@ COM_METHOD("dsound", IDirectSound3DListener, GetAllParameters, 1) {
 
 // eax.dll #6 = EAXDirectSoundCreate(guid, ppDS, outer): the game's only DirectSound entry point. We return plain DirectSound
 // (no EAX property sets: QueryInterface for IKsPropertySet fails and the game continues without reverb).
+static inline uint32_t ds_ft_arg(const Ctx* c, const uint8_t* base, int n) {
+  uint32_t v; memcpy(&v, base + uint32_t(c->r[4] + 4 + 4 * n), 4); return v;
+}
+static Buf* ds_buf_fast(uint8_t* base, uint32_t self) {
+  uint32_t id; memcpy(&id, base + self + 8, 4);
+  if (id == 0) return &mixer().primary;
+  auto it = mixer().bufs.find(id);
+  return it == mixer().bufs.end() ? nullptr : it->second.get();
+}
+static uint32_t ft_DSB_GetCurrentPosition(Ctx* c, uint8_t* base) {
+  std::lock_guard<std::mutex> lk(mixer().mx);
+  Buf* b = ds_buf_fast(base, ds_ft_arg(c, base, 0));
+  if (!b) return DSERR_INVALIDPARAM;
+  uint32_t play = uint32_t(b->pos) * b->frame_bytes();
+  if (b->size) play %= b->size;
+  uint32_t lead = std::min<uint32_t>(b->playing ? (b->freq ? b->freq : b->rate) / 50 * b->frame_bytes() : 0, b->size);
+  uint32_t p1 = ds_ft_arg(c, base, 1), p2 = ds_ft_arg(c, base, 2);
+  if (p1) memcpy(base + p1, &play, 4);
+  if (p2) { uint32_t w = b->size ? (play + lead) % b->size : 0; memcpy(base + p2, &w, 4); }
+  return DS_OK;
+}
+static uint32_t ft_DSB_SetVolume(Ctx* c, uint8_t* base) {
+  std::lock_guard<std::mutex> lk(mixer().mx);
+  Buf* b = ds_buf_fast(base, ds_ft_arg(c, base, 0));
+  if (!b) return DSERR_INVALIDPARAM;
+  int v = int32_t(ds_ft_arg(c, base, 1));
+  if (v > 0 || v < -10000) return DSERR_INVALIDPARAM;
+  b->vol = v;
+  return DS_OK;
+}
+static uint32_t ft_DS3DB_SetPosition(Ctx* c, uint8_t* base) {
+  std::lock_guard<std::mutex> lk(mixer().mx);
+  Buf* b = ds_buf_fast(base, ds_ft_arg(c, base, 0));
+  if (!b) return DSERR_INVALIDPARAM;
+  for (int i = 0; i < 3; i++) b->p3[i] = fl(ds_ft_arg(c, base, 1 + i));
+  return DS_OK;
+}
+void register_fast_thunks_dsound(Runtime& rt) {
+  rt.register_fast_thunk_by_name("dsound!IDirectSoundBuffer8::GetCurrentPosition", ft_DSB_GetCurrentPosition, 12);
+  rt.register_fast_thunk_by_name("dsound!IDirectSoundBuffer8::SetVolume", ft_DSB_SetVolume, 8);
+  rt.register_fast_thunk_by_name("dsound!IDirectSound3DBuffer::SetPosition", ft_DS3DB_SetPosition, 20);
+}
 static ApiReg eax_create("eax!#6", 3, create);
 
 }  // namespace gta

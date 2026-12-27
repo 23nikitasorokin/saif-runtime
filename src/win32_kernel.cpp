@@ -790,6 +790,26 @@ API("kernel32", FindClose, 1) { w32().handles.erase(rt.arg(0)); return 1; });
 }  // namespace gta
 
 namespace gta {
+extern Runtime* g_runtime_instance;
+static inline uint32_t kft_arg(const Ctx* c, const uint8_t* base, int n) {
+  uint32_t v; memcpy(&v, base + uint32_t(c->r[4] + 4 + 4 * n), 4); return v;
+}
+static uint32_t ft_GetTickCount(Ctx* c, uint8_t*) {
+  uint64_t t = host_mono_ns() / 1000000;
+  if (g_runtime_instance) g_runtime_instance->maybe_yield_fast(c, t);
+  return uint32_t(t) + 600000;
+}
+static uint32_t ft_VirtualProtect(Ctx* c, uint8_t* base) {
+  uint32_t addr = kft_arg(c, base, 0), len = kft_arg(c, base, 1), oldp = kft_arg(c, base, 3);
+  if (oldp) { uint32_t prot = 0x40; memcpy(base + oldp, &prot, 4); }
+  if (code_may_change() && g_runtime_instance && g_runtime_instance->jit)
+    g_runtime_instance->jit->invalidate_range(addr, len);
+  return 1;
+}
+void register_fast_thunks_kernel(Runtime& rt) {
+  rt.register_fast_thunk_by_name("kernel32!GetTickCount", ft_GetTickCount, 0);
+  if (!getenv("GTA_VP_LOG")) rt.register_fast_thunk_by_name("kernel32!VirtualProtect", ft_VirtualProtect, 16);
+}
 API("kernel32", InitializeCriticalSectionAndSpinCount, 2) {
   uint32_t p = rt.arg(0); memset(rt.g.ptr(p), 0, 24); rt.g.at<int32_t>(p + 4) = -1; return 1;
 });

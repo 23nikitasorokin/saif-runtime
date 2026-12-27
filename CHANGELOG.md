@@ -13,7 +13,7 @@ All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with 
 | Clean City Hall baseline (local test range) | **148.1** | 5.1 ms | 5.6 ms |
 | 40 vehicles @ LS Airport | **107–120** | 7.1–7.6 ms | 4.7–6.7 ms |
 | Heavy crowd `/stress 2` (60 static `CActor` + 25 cars) | **67–81** | 11.2–13.7 ms | 5.8–8.1 ms |
-| Live NPC crowd `/stress 2` (60 real running `open.mp` NPCs + 25 cars) | **54–61** | 15.2–17.3 ms | 6.1–7.6 ms |
+| Live NPC crowd `/stress 2` (60 real running `open.mp` NPCs + 25 cars) | **98.6–100.3** | 9.87–10.07 ms | 7.98–9.87 ms |
 
 ---
 
@@ -34,6 +34,11 @@ All changes below are verified on macOS 27.3 (Apple M1, 8 GB RAM, `arm64`) with 
 - **Flat `vcache`/`icache` and texture lookup tables**, non-atomic render counters.
 
 ## Performance — JIT, Intrinsics & OS (`src/jit.cpp`, `src/patches.cpp`, `src/win32_kernel.cpp`, `src/vfs.cpp`)
+- **JIT 2.0: `tbl_` in `x29`, in-place `d8..d15` x87 register cache, lazy `FTOP` & 8-JCC superblocks (`src/jit.cpp`)** — eliminates `ldr [XCTX, #O_TBL]` on indirect jumps/`fast_thunk` returns, keeps x87 `ST(0..7)` live in callee-saved `d8..d15` with in-place arithmetic and lazy `O_FTOP` updates, and merges up to 8 forward `JCC` edges into straight-line superblocks (`GTA_JIT_CHECK=1` verified). Combined with the native intrinsics below, pushed 60-NPC `/stress 2` from **67.2–67.3 FPS (`13.4 ms CPU`) -> 98.6–100.3 FPS (`p50=9.75–10.01 ms`, `cpu=9.87–10.07 ms`, `p99=12.16–12.29 ms`)**.
+- **Removed SA-MP R5 per-frame `Sleep(1)` hook (`0x300a23e0`, `src/samp.cpp`)** — `0x53e935` was jumping into SA-MP's `push 1; call Sleep; jmp 0x561a80`, forcing a `~1 ms` macOS `nanosleep` (`__semwait_signal`, `7.07%` CPU) on every frame; NOPed cleanly under `!lock_fps` (**68.7 -> 78.3 FPS**).
+- **Native ARM64 NEON RenderWare SSE skinning (`0x7caad0`, `0x7cab80`, `0x7cac60`), `CMatrix` (`0x59be30`, `0x59c790`), & `RwV3dTransformPoint` (`0x80d570`)** — replaces `_rpSkinIntelSSE*` (`3.16%+`), `CMatrix::operator*` (`1.54%`), `Multiply3x3MatVec` (`0.29%`), and `RwV3dTransformPoint` (`0.62%`) with direct leaf ARM64 NEON `vfmaq_n_f32` fast thunks.
+- **Native `CShadowVolume::Render` quad batch copy (`0x710df2`), RW D3D9 state trackers (`0x7fc2d0/320/340/3a0`), & `IDirect3DVertexBuffer9/IndexBuffer9::Lock/Unlock` fast thunks (`src/patches.cpp`, `src/d3d9.cpp`)** — accelerates immediate shadow volume emission, RenderWare RS/TSS cache bookkeeping, and D3D9 dynamic buffer locks (`~1M/10s`) while skipping `lock_log` churn on dynamic VBs.
+- **Generic single-stream 3D NEON `convert_vertices` (`src/gfx_metal.mm`)** — templated `vst1q_u32` fast path (`convert_3d_neon`) covering all 16 single-stream 3D `Pos`/`Nrm`/`Col`/`UV0`/`UV1` combinations (`convert_vertices`: `6.08% -> 4.02%`).
 - **Native ARM64 `PUSHAD`/`POPAD` (`0x60`/`0x61`)** in `src/jit.cpp` — eliminates the majority of Unicorn fallbacks inside SA-MP hooks.
 - **Indirect `fast_thunk` trampolines in `Jit::tbl_` (`5757ddb`, `24c23a9`, `3b4cac5`)** — dedicated 64 KB `MAP_JIT` arena (`fast_cache_`) reinstalled in `Jit::flush()` for 18 hot D3D9 COM methods (`DrawPrimitive`, `DrawIndexedPrimitive`, `DrawPrimitiveUP`, `DrawIndexedPrimitiveUP`, `SetTexture`, `SetRenderState`, `SetTextureStageState`, `SetSamplerState`, `SetIndices`, `SetStreamSource`, `SetTransform`, `SetMaterial`, `SetLight`, `LightEnable`, `SetFVF`, `SetVertexDeclaration`, `SetVertexShader`, `SetPixelShader`) plus `SetSampFog` and `SetScissorRect` equality early-out.
 - **Trimmed `fast_thunk` prologue/epilogue (`3171678`, `316ca3e`)** — leverages AAPCS64 callee-saved registers (`r[2,3,6,7]` no longer saved/reloaded), drops unused `mrs_nzcv`/`str` save (~12.6M calls/5s), and disables `O_BUDGET` decrement on direct `emit_exit` fast_thunk returns.

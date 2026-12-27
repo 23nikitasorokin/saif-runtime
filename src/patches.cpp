@@ -1246,6 +1246,60 @@ static uint32_t ft_ShadowCopyQuads(Ctx* c, uint8_t* base) {
 
 API("saif", ShadowCopyQuads, 0) { return 0; });
 
+// Native RenderWare D3D9 render-state & TSS dirty trackers (0x7fc2d0, 0x7fc320, 0x7fc340, 0x7fc3a0).
+static uint32_t ft_RwD3D9SetRenderState(Ctx* c, uint8_t* base) {
+  uint32_t st = ft_arg(c, base, 0), val = ft_arg(c, base, 1);
+  uint32_t* cache = reinterpret_cast<uint32_t*>(base + 0xc991d0);
+  if (cache[st * 2] != val) {
+    cache[st * 2] = val;
+    if (!cache[st * 2 + 1]) {
+      cache[st * 2 + 1] = 1;
+      uint32_t cnt = *reinterpret_cast<uint32_t*>(base + 0xc9a5ec);
+      *reinterpret_cast<uint32_t*>(base + 0xc98b40 + cnt * 4) = st;
+      *reinterpret_cast<uint32_t*>(base + 0xc9a5ec) = cnt + 1;
+    }
+  }
+  return 0;
+}
+
+static uint32_t ft_RwD3D9GetRenderState(Ctx* c, uint8_t* base) {
+  uint32_t st = ft_arg(c, base, 0), out_p = ft_arg(c, base, 1);
+  uint32_t val = *reinterpret_cast<const uint32_t*>(base + 0xc991d0 + st * 8);
+  memcpy(base + out_p, &val, 4);
+  return 0;
+}
+
+static uint32_t ft_RwD3D9SetTextureStageState(Ctx* c, uint8_t* base) {
+  uint32_t stage = ft_arg(c, base, 0), type = ft_arg(c, base, 1), val = ft_arg(c, base, 2);
+  uint32_t idx = stage * 33u + type;
+  uint32_t* cache = reinterpret_cast<uint32_t*>(base + 0xc980f8);
+  if (cache[idx * 2] != val) {
+    cache[idx * 2] = val;
+    if (!cache[idx * 2 + 1]) {
+      cache[idx * 2 + 1] = 1;
+      uint32_t cnt = *reinterpret_cast<uint32_t*>(base + 0xc9a5f0);
+      uint32_t* q = reinterpret_cast<uint32_t*>(base + 0xc99c80 + cnt * 8);
+      q[0] = stage;
+      q[1] = type;
+      *reinterpret_cast<uint32_t*>(base + 0xc9a5f0) = cnt + 1;
+    }
+  }
+  return 0;
+}
+
+static uint32_t ft_RwD3D9GetTextureStageState(Ctx* c, uint8_t* base) {
+  uint32_t stage = ft_arg(c, base, 0), type = ft_arg(c, base, 1), out_p = ft_arg(c, base, 2);
+  uint32_t idx = stage * 33u + type;
+  uint32_t val = *reinterpret_cast<const uint32_t*>(base + 0xc980f8 + idx * 8);
+  memcpy(base + out_p, &val, 4);
+  return 0;
+}
+
+API("saif", RwD3D9SetRenderState, 0) { return 0; });
+API("saif", RwD3D9GetRenderState, 0) { return 0; });
+API("saif", RwD3D9SetTextureStageState, 0) { return 0; });
+API("saif", RwD3D9GetTextureStageState, 0) { return 0; });
+
 API("saif", RwSkinRigid, 0) { return 0; });
 API("saif", RwSkinIndexedRigid, 0) { return 0; });
 API("saif", RwSkinMatrixBlend, 0) { return 0; });
@@ -1567,6 +1621,26 @@ void apply_guest_patches(Runtime& rt) {
       }
     } else {
       fprintf(stderr, "[patch] ShadowCopyQuads intrinsic: bytes differ, not applied\n");
+    }
+    struct { uint32_t va; const char* name; FastThunkFn fn; const uint8_t* pat; size_t len; } rw_state_hooks[] = {
+      {0x7fc2d0u, "RwD3D9SetRenderState", ft_RwD3D9SetRenderState,
+        (const uint8_t*)"\x8b\x44\x24\x04\x8b\x4c\x24\x08\x39\x0c\xc5\xd0\x91\xc9\x00", 15},
+      {0x7fc320u, "RwD3D9GetRenderState", ft_RwD3D9GetRenderState,
+        (const uint8_t*)"\x8b\x44\x24\x04\x8b\x54\x24\x08\x8b\x0c\xc5\xd0\x91\xc9\x00", 15},
+      {0x7fc340u, "RwD3D9SetTextureStageState", ft_RwD3D9SetTextureStageState,
+        (const uint8_t*)"\x8b\x4c\x24\x04\x8b\x54\x24\x08\x8b\xc1\x56", 11},
+      {0x7fc3a0u, "RwD3D9GetTextureStageState", ft_RwD3D9GetTextureStageState,
+        (const uint8_t*)"\x8b\x44\x24\x04\x8b\x54\x24\x08\x8b\xc8\xc1\xe1\x05", 13},
+    };
+    for (auto& rh : rw_state_hooks) {
+      uint8_t* mr = rt.g.ptr(rh.va);
+      if (!memcmp(mr, rh.pat, rh.len)) {
+        uint32_t t = rt.make_thunk("saif", rh.name);
+        rt.register_fast_thunk(t, rh.fn, 0);
+        mr[0] = 0xe9; int32_t rj = int32_t(t - (rh.va + 5)); memcpy(mr + 1, &rj, 4);
+      } else {
+        fprintf(stderr, "[patch] %s intrinsic: bytes differ, not applied\n", rh.name);
+      }
     }
   }
   for (auto& p : patches) {

@@ -762,6 +762,13 @@ struct Tr {
     if (diff == 0) a.add_uxtw(17, XCTX, 7);
     else { a.add_imm(16, 7, 8 * diff); a.logic_imm(0, 16, 16, 63); a.add_uxtw(17, XCTX, 16); }
   }
+  int fp_pin(int i) {   // ensures ST(i) is loaded in its cached callee-saved d8..d15 register and returns its reg number (8..15)
+    int r = (fp_vtop + i) & 7;
+    if (!fp_valid[r]) { fp_slot_rel_entry(r); a.ldr_d_i(8 + r, 17, 80); fp_valid[r] = true; }
+    return 8 + r;
+  }
+  int fp_alloc_top() { fp_push(); return 8 + fp_vtop; }
+  void fp_mark_dirty(int i) { int r = (fp_vtop + i) & 7; fp_valid[r] = true; fp_dirty[r] = true; }
   void fp_ld(int d, int i) {
     int r = (fp_vtop + i) & 7;
     if (!fp_valid[r]) { fp_slot_rel_entry(r); a.ldr_d_i(8 + r, 17, 80); fp_valid[r] = true; }
@@ -809,20 +816,20 @@ struct Tr {
     a.logic_imm(0, 17, 16, 1); a.lsl_i(17, 17, 1); a.lsr_i(16, 16, 1); a.orr_r(16, 16, 17);
     a.lsl_i(16, 16, 22); a.msr_fpcr(16);
   }
-  // compare d0 with d1 into the x87 condition bits of FSW (C0 bit 8, C2 bit 10, C3 bit 14); EFLAGS are preserved
-  void fp_compare_fsw() {
+  // compare x with y into the x87 condition bits of FSW (C0 bit 8, C2 bit 10, C3 bit 14); EFLAGS are preserved
+  void fp_compare_fsw(int x = 0, int y = 1) {
     bool keep = live_after() != 0;
     if (keep) a.mrs_nzcv(15);
-    a.fcmp_d(0, 1);
+    a.fcmp_d(x, y);
     a.movz(17, 0x0100); a.csel(16, 17, 31, MI);
     a.movz(17, 0x4000); a.csel(16, 17, 16, EQ);
     a.movz(17, 0x4500); a.csel(16, 17, 16, VS);
     if (keep) a.msr_nzcv(15);
     a.str_imm(1, 16, XCTX, O_FSW);
   }
-  // fcomi family: compare d0 with d1 straight into EFLAGS (ZF/PF/CF; OF/SF cleared)
-  void fp_compare_eflags() {
-    a.fcmp_d(0, 1);
+  // fcomi family: compare x with y straight into EFLAGS (ZF/PF/CF; OF/SF cleared)
+  void fp_compare_eflags(int x = 0, int y = 1) {
+    a.fcmp_d(x, y);
     if (live_flag(F_P)) { a.cset(17, VC); a.str_w_i(17, XCTX, O_LASTRES); }   // lastres=1 -> PF=0 (ordered), 0 -> PF=1 (unordered)
     a.movz(16, 0x2000, 1); a.movz(17, 0x6000, 1); a.csel(16, 17, 16, EQ);
     a.csel(16, 31, 16, MI);
@@ -853,47 +860,50 @@ struct Tr {
       case 0xd8: case 0xdc: {
         if (mem) {
           if (op == 0xd8) { a.ldr_s(0, XB, e); a.fcvt_ds(0, 0); } else a.ldr_d(0, XB, e);
-          fp_ld(1, 0);
-          if (ext == 2 || ext == 3) { a.fmov_dd(2, 0); a.fmov_dd(0, 1); a.fmov_dd(1, 2); fp_compare_fsw(); if (ext == 3) cmp_pop(1); return true; }
-          fp_arith(ext, 1, 1, 0); fp_st(1, 0); return true;
+          int st0 = fp_pin(0);
+          if (ext == 2 || ext == 3) { fp_compare_fsw(st0, 0); if (ext == 3) cmp_pop(1); return true; }
+          fp_arith(ext, st0, st0, 0); fp_mark_dirty(0); return true;
         }
         if (op == 0xd8) {
-          fp_ld(0, 0); fp_ld(1, rm);
-          if (ext == 2 || ext == 3) { fp_compare_fsw(); if (ext == 3) cmp_pop(1); return true; }
-          fp_arith(ext, 0, 0, 1); fp_st(0, 0); return true;
+          int st0 = fp_pin(0), strm = fp_pin(rm);
+          if (ext == 2 || ext == 3) { fp_compare_fsw(st0, strm); if (ext == 3) cmp_pop(1); return true; }
+          fp_arith(ext, st0, st0, strm); fp_mark_dirty(0); return true;
         }
         if (ext == 2 || ext == 3) return false;
         { static const int map[8] = {0, 1, 0, 0, 5, 4, 7, 6};
-          fp_ld(0, rm); fp_ld(1, 0);      // a = st(i), b = st0
-          fp_arith(map[ext], 0, 0, 1); fp_st(0, rm); }
+          int strm = fp_pin(rm), st0 = fp_pin(0);   // a = st(i), b = st0
+          fp_arith(map[ext], strm, strm, st0); fp_mark_dirty(rm); }
         return true;
       }
       case 0xd9: {
         if (mem) {
           switch (ext) {
-            case 0: a.ldr_s(0, XB, e); a.fcvt_ds(0, 0); fp_push(); fp_st(0, 0); return true;
-            case 2: case 3: fp_ld(0, 0); a.fcvt_sd(0, 0); a.str_s(0, XB, e); if (ext == 3) fp_pop(); return true;
+            case 0: { a.ldr_s(0, XB, e); int st0 = fp_alloc_top(); a.fcvt_ds(st0, 0); fp_mark_dirty(0); return true; }
+            case 2: case 3: { int st0 = fp_pin(0); a.fcvt_sd(0, st0); a.str_s(0, XB, e); if (ext == 3) fp_pop(); return true; }
             case 5: a.ldrh_w(10, XB, e); a.str_imm(1, 10, XCTX, O_FCW); fp_set_rounding(10); return true;
             case 7: a.ldr_imm(1, 10, XCTX, O_FCW); a.strh_w(10, XB, e); return true;
             default: return false;
           }
         }
-        if (mr >= 0xc0 && mr <= 0xc7) { fp_ld(0, rm); fp_push(); fp_st(0, 0); return true; }
-        if (mr >= 0xc8 && mr <= 0xcf) { fp_ld(0, 0); fp_ld(1, rm); fp_st(1, 0); fp_st(0, rm); return true; }
+        if (mr >= 0xc0 && mr <= 0xc7) { int src = fp_pin(rm); int dst = fp_alloc_top(); if (dst != src) a.fmov_dd(dst, src); fp_mark_dirty(0); return true; }
+        if (mr >= 0xc8 && mr <= 0xcf) {
+          if (rm != 0) { int d0 = fp_pin(0), d1 = fp_pin(rm); a.fmov_dd(0, d0); a.fmov_dd(d0, d1); a.fmov_dd(d1, 0); fp_mark_dirty(0); fp_mark_dirty(rm); }
+          return true;
+        }
         switch (mr) {
           case 0xd0: return true;
-          case 0xe0: fp_ld(0, 0); a.fneg_d(0, 0); fp_st(0, 0); return true;
-          case 0xe1: fp_ld(0, 0); a.fabs_d(0, 0); fp_st(0, 0); return true;
-          case 0xe4: fp_ld(0, 0); a.fmov_dx(1, 31); fp_compare_fsw(); return true;
-          case 0xe8: fp_const(0, 1.0); fp_push(); fp_st(0, 0); return true;
-          case 0xee: a.fmov_dx(0, 31); fp_push(); fp_st(0, 0); return true;
-          case 0xeb: fp_const(0, 3.14159265358979323846); fp_push(); fp_st(0, 0); return true;
-          case 0xea: fp_const(0, 1.44269504088896340736); fp_push(); fp_st(0, 0); return true;
-          case 0xe9: fp_const(0, 3.32192809488736234787); fp_push(); fp_st(0, 0); return true;
-          case 0xec: fp_const(0, 0.30102999566398119521); fp_push(); fp_st(0, 0); return true;
-          case 0xed: fp_const(0, 0.69314718055994530942); fp_push(); fp_st(0, 0); return true;
-          case 0xfa: fp_ld(0, 0); a.fsqrt_d(0, 0); if (g_x87_single) { a.fcvt_sd(0, 0); a.fcvt_ds(0, 0); } fp_st(0, 0); return true;
-          case 0xfc: fp_ld(0, 0); a.frintx_d(0, 0); fp_st(0, 0); return true;
+          case 0xe0: { int d0 = fp_pin(0); a.fneg_d(d0, d0); fp_mark_dirty(0); return true; }
+          case 0xe1: { int d0 = fp_pin(0); a.fabs_d(d0, d0); fp_mark_dirty(0); return true; }
+          case 0xe4: { int d0 = fp_pin(0); a.fmov_dx(1, 31); fp_compare_fsw(d0, 1); return true; }
+          case 0xe8: { int d0 = fp_alloc_top(); fp_const(d0, 1.0); fp_mark_dirty(0); return true; }
+          case 0xee: { int d0 = fp_alloc_top(); a.fmov_dx(d0, 31); fp_mark_dirty(0); return true; }
+          case 0xeb: { int d0 = fp_alloc_top(); fp_const(d0, 3.14159265358979323846); fp_mark_dirty(0); return true; }
+          case 0xea: { int d0 = fp_alloc_top(); fp_const(d0, 1.44269504088896340736); fp_mark_dirty(0); return true; }
+          case 0xe9: { int d0 = fp_alloc_top(); fp_const(d0, 3.32192809488736234787); fp_mark_dirty(0); return true; }
+          case 0xec: { int d0 = fp_alloc_top(); fp_const(d0, 0.30102999566398119521); fp_mark_dirty(0); return true; }
+          case 0xed: { int d0 = fp_alloc_top(); fp_const(d0, 0.69314718055994530942); fp_mark_dirty(0); return true; }
+          case 0xfa: { int d0 = fp_pin(0); a.fsqrt_d(d0, d0); if (g_x87_single) { a.fcvt_sd(d0, d0); a.fcvt_ds(d0, d0); } fp_mark_dirty(0); return true; }
+          case 0xfc: { int d0 = fp_pin(0); a.frintx_d(d0, d0); fp_mark_dirty(0); return true; }
           case 0xfe: fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_fsin)); fp_w7_live = false; fp_st(0, 0); return true;
           case 0xff: fp_ld(0, 0); call_host(reinterpret_cast<const void*>(&jit_fcos)); fp_w7_live = false; fp_st(0, 0); return true;
           case 0xf3: fp_ld(0, 1); fp_ld(1, 0); call_host(reinterpret_cast<const void*>(&jit_fatan2)); fp_w7_live = false; fp_pop(); fp_st(0, 0); return true;
@@ -913,30 +923,30 @@ struct Tr {
         if (mem) {
           if (op == 0xda) a.ldr_w(10, XB, e); else a.ldrsh_w(10, XB, e);
           a.scvtf_dw(0, 10);
-          fp_ld(1, 0);
-          if (ext == 2 || ext == 3) { a.fmov_dd(2, 0); a.fmov_dd(0, 1); a.fmov_dd(1, 2); fp_compare_fsw(); if (ext == 3) cmp_pop(1); return true; }
-          fp_arith(ext, 1, 1, 0); fp_st(1, 0); return true;
+          int st0 = fp_pin(0);
+          if (ext == 2 || ext == 3) { fp_compare_fsw(st0, 0); if (ext == 3) cmp_pop(1); return true; }
+          fp_arith(ext, st0, st0, 0); fp_mark_dirty(0); return true;
         }
         if (op == 0xda && mr >= 0xc0 && mr <= 0xdf && ext <= 2) {   // fcmovb/e/be (da), fcmovnb/ne/nbe (db is handled below): st0 = st(i) when the condition holds
           static const Cond dacc[3] = {LO, EQ, LS};
-          fp_ld(0, 0); fp_ld(1, rm); a.fcsel_d(0, 1, 0, dacc[ext]); fp_st(0, 0); return true;
+          int st0 = fp_pin(0), strm = fp_pin(rm); a.fcsel_d(st0, strm, st0, dacc[ext]); fp_mark_dirty(0); return true;
         }
         if (op == 0xda) {
-          if (mr == 0xe9) { fp_ld(0, 0); fp_ld(1, 1); fp_compare_fsw(); cmp_pop(2); return true; }   // fucompp
+          if (mr == 0xe9) { fp_compare_fsw(fp_pin(0), fp_pin(1)); cmp_pop(2); return true; }   // fucompp
           return false;
         }
-        if (mr == 0xd9) { fp_ld(0, 0); fp_ld(1, 1); fp_compare_fsw(); cmp_pop(2); return true; }       // fcompp
+        if (mr == 0xd9) { fp_compare_fsw(fp_pin(0), fp_pin(1)); cmp_pop(2); return true; }       // fcompp
         if (ext == 2 || ext == 3) return false;
         { static const int map[8] = {0, 1, 0, 0, 5, 4, 7, 6};
-          fp_ld(0, rm); fp_ld(1, 0);
-          fp_arith(map[ext], 0, 0, 1); fp_st(0, rm); fp_pop(); }
+          int strm = fp_pin(rm), st0 = fp_pin(0);
+          fp_arith(map[ext], strm, strm, st0); fp_mark_dirty(rm); fp_pop(); }
         return true;
       }
       case 0xdb: {
         if (mem) {
           switch (ext) {
-            case 0: a.ldr_w(10, XB, e); a.scvtf_dw(0, 10); fp_push(); fp_st(0, 0); return true;
-            case 2: case 3: fp_ld(0, 0); a.frintx_d(0, 0); a.fcvtzs_wd(10, 0); a.str_w(10, XB, e); if (ext == 3) fp_pop(); return true;
+            case 0: { a.ldr_w(10, XB, e); int st0 = fp_alloc_top(); a.scvtf_dw(st0, 10); fp_mark_dirty(0); return true; }
+            case 2: case 3: { int st0 = fp_pin(0); a.frintx_d(0, st0); a.fcvtzs_wd(10, 0); a.str_w(10, XB, e); if (ext == 3) fp_pop(); return true; }
             case 5: a.add_uxtw(0, XB, e); call_host(reinterpret_cast<const void*>(&jit_fld80)); fp_w7_live = false; fp_push(); fp_st(0, 0); return true;
             case 7: fp_ld(0, 0); a.add_uxtw(0, XB, e); call_host(reinterpret_cast<const void*>(&jit_fst80)); fp_w7_live = false; fp_pop(); return true;
             default: return false;
@@ -944,33 +954,33 @@ struct Tr {
         }
         if (mr >= 0xc0 && mr <= 0xdf && ext <= 2) {   // fcmovnb/ne/nbe
           static const Cond dbcc[3] = {HS, NE, HI};
-          fp_ld(0, 0); fp_ld(1, rm); a.fcsel_d(0, 1, 0, dbcc[ext]); fp_st(0, 0); return true;
+          int st0 = fp_pin(0), strm = fp_pin(rm); a.fcsel_d(st0, strm, st0, dbcc[ext]); fp_mark_dirty(0); return true;
         }
-        if ((mr >= 0xe8 && mr <= 0xef) || (mr >= 0xf0 && mr <= 0xf7)) { fp_ld(0, 0); fp_ld(1, rm); fp_compare_eflags(); return true; }   // fucomi / fcomi
+        if ((mr >= 0xe8 && mr <= 0xef) || (mr >= 0xf0 && mr <= 0xf7)) { fp_compare_eflags(fp_pin(0), fp_pin(rm)); return true; }   // fucomi / fcomi
         return false;
       }
       case 0xdd: {
         if (mem) {
           switch (ext) {
-            case 0: a.ldr_d(0, XB, e); fp_push(); fp_st(0, 0); return true;
-            case 2: case 3: fp_ld(0, 0); a.str_d(0, XB, e); if (ext == 3) fp_pop(); return true;
+            case 0: { int st0 = fp_alloc_top(); a.ldr_d(st0, XB, e); fp_mark_dirty(0); return true; }
+            case 2: case 3: { int st0 = fp_pin(0); a.str_d(st0, XB, e); if (ext == 3) fp_pop(); return true; }
             default: return false;
           }
         }
-        if (mr >= 0xd0 && mr <= 0xd7) { fp_ld(0, 0); fp_st(0, rm); return true; }
-        if (mr >= 0xd8 && mr <= 0xdf) { fp_ld(0, 0); fp_st(0, rm); fp_pop(); return true; }
-        if (mr >= 0xe0 && mr <= 0xe7) { fp_ld(0, 0); fp_ld(1, rm); fp_compare_fsw(); return true; }
-        if (mr >= 0xe8 && mr <= 0xef) { fp_ld(0, 0); fp_ld(1, rm); fp_compare_fsw(); fp_pop(); return true; }
+        if (mr >= 0xd0 && mr <= 0xd7) { int st0 = fp_pin(0), strm = 8 + ((fp_vtop + rm) & 7); if (strm != st0) a.fmov_dd(strm, st0); fp_mark_dirty(rm); return true; }
+        if (mr >= 0xd8 && mr <= 0xdf) { int st0 = fp_pin(0), strm = 8 + ((fp_vtop + rm) & 7); if (strm != st0) a.fmov_dd(strm, st0); fp_mark_dirty(rm); fp_pop(); return true; }
+        if (mr >= 0xe0 && mr <= 0xe7) { fp_compare_fsw(fp_pin(0), fp_pin(rm)); return true; }
+        if (mr >= 0xe8 && mr <= 0xef) { fp_compare_fsw(fp_pin(0), fp_pin(rm)); fp_pop(); return true; }
         if (mr >= 0xc0 && mr <= 0xc7) return true;   // ffree: tags are not tracked
         return false;
       }
       case 0xdf: {
         if (mem) {
           switch (ext) {
-            case 0: a.ldrsh_w(10, XB, e); a.scvtf_dw(0, 10); fp_push(); fp_st(0, 0); return true;
-            case 5: a.ldr_x(10, XB, e); a.scvtf_dx(0, 10); fp_push(); fp_st(0, 0); return true;
-            case 2: case 3: fp_ld(0, 0); a.frintx_d(0, 0); a.fcvtzs_wd(10, 0); a.strh_w(10, XB, e); if (ext == 3) fp_pop(); return true;
-            case 7: fp_ld(0, 0); a.frintx_d(0, 0); a.fcvtzs_xd(10, 0); a.str_x(10, XB, e); fp_pop(); return true;
+            case 0: { a.ldrsh_w(10, XB, e); int st0 = fp_alloc_top(); a.scvtf_dw(st0, 10); fp_mark_dirty(0); return true; }
+            case 5: { a.ldr_x(10, XB, e); int st0 = fp_alloc_top(); a.scvtf_dx(st0, 10); fp_mark_dirty(0); return true; }
+            case 2: case 3: { int st0 = fp_pin(0); a.frintx_d(0, st0); a.fcvtzs_wd(10, 0); a.strh_w(10, XB, e); if (ext == 3) fp_pop(); return true; }
+            case 7: { int st0 = fp_pin(0); a.frintx_d(0, st0); a.fcvtzs_xd(10, 0); a.str_x(10, XB, e); fp_pop(); return true; }
             default: return false;
           }
         }
@@ -979,7 +989,7 @@ struct Tr {
           a.ldr_imm(1, 16, XCTX, O_FSW); a.lsr_i(17, 7, 3); a.lsl_i(17, 17, 11); a.orr_r(16, 16, 17); a.bfi(G(0), 16, 0, 16);
           return true;
         }
-        if ((mr >= 0xe8 && mr <= 0xef) || (mr >= 0xf0 && mr <= 0xf7)) { fp_ld(0, 0); fp_ld(1, rm); fp_compare_eflags(); fp_pop(); return true; }   // fucomip / fcomip
+        if ((mr >= 0xe8 && mr <= 0xef) || (mr >= 0xf0 && mr <= 0xf7)) { fp_compare_eflags(fp_pin(0), fp_pin(rm)); fp_pop(); return true; }   // fucomip / fcomip
         return false;
       }
       default: return false;
@@ -1888,7 +1898,7 @@ Block* Jit::translate(uint32_t eip) {
     if (!check_mode && is_jcc(id) && id != X86_INS_JP && id != X86_INS_JNP &&
         ins[cnt].detail->x86.operands[0].type == X86_OP_IMM &&
         uint32_t(ins[cnt].detail->x86.operands[0].imm) > uint32_t(ins[cnt].address) &&
-        jcc_cnt < 4) {
+        jcc_cnt < 8) {
       jcc_cnt++;
       continue;
     }

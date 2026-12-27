@@ -357,6 +357,26 @@ static uint32_t ft_ProcessLineTriPrecheck(Ctx* c, uint8_t* base) {
   if (d0 * d1 > 0.0f && fabsf(d0) > 1e-5f && fabsf(d1) > 1e-5f) return 0u;
   return 1u;
 }
+static uint32_t ft_Im3DCopy16(Ctx* c, uint8_t* base) {
+  // Called via stub: push edx; call thunk; add esp, 4; jmp 0x80e61d
+  uint32_t count = ft_arg(c, base, 0);
+  uint32_t orig_esp = c->r[4] + 8;
+  uint32_t dst_p, src_p;
+  memcpy(&dst_p, base + orig_esp + 0x20, 4);
+  memcpy(&src_p, base + orig_esp + 0x18, 4);
+  if (!count || dst_p < 0x10000 || src_p < 0x10000) return 0u;
+  const uint8_t* src = base + src_p;
+  uint8_t* dst = base + dst_p;
+  for (uint32_t i = 0; i < count; i++, src += 0x24, dst += 0x10) {
+    uint32_t x, y, z, col;
+    memcpy(&x,   src + 0x00, 4);
+    memcpy(&y,   src + 0x04, 4);
+    memcpy(&z,   src + 0x08, 4);
+    memcpy(&col, src + 0x18, 4);
+    vst1q_u32(reinterpret_cast<uint32_t*>(dst), ((uint32x4_t){x, y, z, col}));
+  }
+  return 0u;
+}
 static uint32_t ft_Control87(Ctx* c, uint8_t* base) {
   static uint16_t s_cw = 0x037f;   // default x87 CW
   uint32_t new_val = ft_arg(c, base, 0);
@@ -949,6 +969,10 @@ API("saif", ProcessLineTriFullPrecheck, 0) {
   return 1;
 });
 
+API("saif", Im3DCopy16, 0) {
+  return 0;
+});
+
 API("saif", Control87, 0) {
   return 0x037f;
 });
@@ -1171,6 +1195,25 @@ void apply_guest_patches(Runtime& rt) {
       }
     } else {
       fprintf(stderr, "[patch] ProcessLineTriFullPrecheck intrinsic: bytes differ, not applied\n");
+    }
+    static const uint8_t im3d_fn[] = {0x8b, 0x44, 0x24, 0x20, 0x8b, 0x4c, 0x24, 0x18, 0x83, 0xc0, 0x08, 0x83, 0xc1, 0x08};
+    uint8_t* mim = rt.g.ptr(0x80e5ef);
+    if (!memcmp(mim, im3d_fn, sizeof im3d_fn)) {
+      uint32_t cur = rt.g.heap_alloc(0x40);
+      if (cur) {
+        uint32_t t = rt.make_thunk("saif", "Im3DCopy16");
+        rt.register_fast_thunk(t, ft_Im3DCopy16, 0);
+        uint8_t* s = rt.g.ptr(cur);
+        // push edx (52); call t (e8 r0); add esp,4 (83 c4 04); jmp 0x80e61d (e9 r1)
+        s[0] = 0x52;
+        s[1] = 0xe8; int32_t r0 = int32_t(t - (cur + 6)); memcpy(s + 2, &r0, 4);
+        s[6] = 0x83; s[7] = 0xc4; s[8] = 0x04;
+        s[9] = 0xe9; int32_t r1 = int32_t(0x80e61du - (cur + 14)); memcpy(s + 10, &r1, 4);
+        mim[0] = 0xe9; int32_t rj = int32_t(cur - (0x80e5efu + 5)); memcpy(mim + 1, &rj, 4);
+        memset(mim + 5, 0x90, 9);
+      }
+    } else {
+      fprintf(stderr, "[patch] Im3DCopy16 intrinsic: bytes differ, not applied\n");
     }
     static const uint8_t cw_fn[] = {0x55, 0x8b, 0xec, 0x51, 0x9b, 0xd9, 0x7d, 0xfc};   // push ebp; mov ebp,esp; push ecx; fstcw [ebp-4]
     uint8_t* mc = rt.g.ptr(0x82e8a7);

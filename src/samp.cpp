@@ -15,6 +15,7 @@
 #include "codepage.h"
 #include "guest.h"
 #include "jit.h"
+#include "textrender.h"
 #include "win32.h"
 
 bool saif_samp_latest_client(std::string& dir, std::string& shared, std::string& error);   // samp_client.mm
@@ -144,6 +145,13 @@ bool samp_setup(Runtime& rt, std::string& err) {
   if (!write_samp_gta_dat(rt, err)) return false;
   rt.vfs.extra_roots_ = {dir};   // samp.saa, SAMP/*.img, fonts and PNGs are read from the game directory by the client
   if (!shared.empty()) rt.vfs.extra_roots_.push_back(shared);
+  // Pre-register SA-MP icon fonts (kill-list weapons & aux icons) so CoreText finds them immediately.
+  for (const char* fn : {"gtaweap3.ttf", "sampaux3.ttf"}) {
+    std::string hp = rt.vfs.resolve_read(std::string("C:\\GTA\\") + fn);
+    if (!hp.empty() && text_register_font(hp)) {
+      fprintf(stderr, "[samp] registered font %s (%s)\n", fn, hp.c_str());
+    }
+  }
   fprintf(stderr, "[samp] client dir %s, shared %s; command line: %s\n", dir.c_str(), shared.empty() ? "-" : shared.c_str(), cl.c_str());
   return guest_dll_load(rt, dir + "/samp.dll", err);
 }

@@ -8,6 +8,7 @@
 #include <set>
 #include "bass_stream.h"
 #include "jit.h"
+#include "textrender.h"
 #include "win32.h"
 
 namespace gta {
@@ -140,7 +141,16 @@ API("gdi32", DeleteDC, 1) { return 1; });
 API("gdi32", GetDIBits, 7) { return 0; });
 API("gdi32", GetObjectA, 3) { return 0; });
 API("gdi32", GetStockObject, 1) { return 0x00040000 + rt.arg(0); });
-API("gdi32", AddFontResourceA, 1) { return 1; });
+API("gdi32", AddFontResourceA, 1) {
+  std::string p = rt.str(rt.arg(0));
+  std::string hp = rt.vfs.resolve_read(p);
+  if (!hp.empty() && text_register_font(hp)) {
+    fprintf(stderr, "[font] registered %s (%s)\n", p.c_str(), hp.c_str());
+    return 1;
+  }
+  fprintf(stderr, "[font] AddFontResourceA(%s) -> not found\n", p.c_str());
+  return 0;
+});
 API("psapi", GetProcessMemoryInfo, 3) {
   uint32_t p = rt.arg(1), cb = rt.arg(2);
   memset(rt.g.ptr(p), 0, cb);

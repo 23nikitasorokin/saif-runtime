@@ -5,11 +5,80 @@
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 
+#include <cctype>
 #include <cmath>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace gta {
 
+static std::mutex g_font_mu;
+static std::unordered_set<std::string> g_font_paths;
+static std::unordered_map<std::string, CGFontRef> g_custom_fonts;
+
+static std::string to_lower_ascii(std::string s) {
+  for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+static void record_cg_name(CFStringRef s, CGFontRef cg) {
+  if (!s) return;
+  NSString* ns = (__bridge NSString*)s;
+  const char* u = ns.UTF8String;
+  if (u && *u) {
+    std::string k = to_lower_ascii(u);
+    if (g_custom_fonts.find(k) == g_custom_fonts.end()) {
+      CGFontRetain(cg);
+      g_custom_fonts[k] = cg;
+    }
+  }
+  CFRelease(s);
+}
+
+bool text_register_font(const std::string& host_path) {
+  if (host_path.empty()) return false;
+  @autoreleasepool {
+    std::lock_guard<std::mutex> lk(g_font_mu);
+    if (g_font_paths.count(host_path)) return true;
+    NSString* p = [NSString stringWithUTF8String:host_path.c_str()];
+    if (!p) return false;
+    NSData* data = [NSData dataWithContentsOfFile:p];
+    if (!data || !data.length) return false;
+    CGDataProviderRef prov = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    if (!prov) return false;
+    CGFontRef cg = CGFontCreateWithDataProvider(prov);
+    CFRelease(prov);
+    if (!cg) return false;
+    // Register in-process and also keep direct CGFontRef keyed by family/full/PS name
+    // (handles legacy TTFs like gtaweap3.ttf that lack a PostScript name table entry).
+    CTFontManagerRegisterGraphicsFont(cg, nullptr);
+    NSURL* url = [NSURL fileURLWithPath:p];
+    CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, nullptr);
+    record_cg_name(CGFontCopyFullName(cg), cg);
+    record_cg_name(CGFontCopyPostScriptName(cg), cg);
+    CTFontRef probe = CTFontCreateWithGraphicsFont(cg, 12.0, nullptr, nullptr);
+    if (probe) {
+      record_cg_name(CTFontCopyFamilyName(probe), cg);
+      record_cg_name(CTFontCopyFullName(probe), cg);
+      record_cg_name(CTFontCopyPostScriptName(probe), cg);
+      CFRelease(probe);
+    }
+    CGFontRelease(cg);
+    g_font_paths.insert(host_path);
+    return true;
+  }
+}
+
 static CTFontRef make_font(const TextStyle& st) {
+  if (!st.face.empty()) {
+    std::lock_guard<std::mutex> lk(g_font_mu);
+    auto it = g_custom_fonts.find(to_lower_ascii(st.face));
+    if (it != g_custom_fonts.end()) {
+      CTFontRef f = CTFontCreateWithGraphicsFont(it->second, st.px, nullptr, nullptr);
+      if (f) return f;
+    }
+  }
   NSString* name = [NSString stringWithUTF8String:st.face.empty() ? "Arial" : st.face.c_str()];
   CTFontRef f = CTFontCreateWithName((__bridge CFStringRef)name, st.px, nullptr);
   CTFontSymbolicTraits want = (st.bold ? kCTFontBoldTrait : 0) | (st.italic ? kCTFontItalicTrait : 0);

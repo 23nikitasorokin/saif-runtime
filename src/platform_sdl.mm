@@ -140,6 +140,7 @@ static float g_render_scale = 1.0f;
 static bool g_vsync_on = false;
 static int g_fps_cap = 0;
 static int g_obj_shadows = 0;  // 0 = Full (60m), 1 = Short (16m), 2 = Vehicles Only
+static bool g_metalfx_on = false;
 static bool g_prefs_loaded = false;
 
 static void ensure_prefs_loaded() {
@@ -176,6 +177,9 @@ static void ensure_prefs_loaded() {
     int m = atoi(env);
     if (m >= 0 && m <= 2) g_obj_shadows = m;
   }
+  if (id v = [ud objectForKey:@"saifMetalFX"]) g_metalfx_on = [v boolValue];
+  if (const char* env = getenv("GTA_METALFX"); env && *env) g_metalfx_on = (strcmp(env, "0") != 0);
+  if (const char* env = getenv("GTA_NO_METALFX"); env && *env && strcmp(env, "0") != 0) g_metalfx_on = false;
 }
 
 float platform_get_render_scale() { ensure_prefs_loaded(); return g_render_scale; }
@@ -214,6 +218,13 @@ void platform_set_obj_shadows(int mode) {
   if (mode < 0 || mode > 2) mode = 0;
   g_obj_shadows = mode;
   [NSUserDefaults.standardUserDefaults setInteger:mode forKey:@"saifObjShadows"];
+}
+bool platform_get_metalfx() { ensure_prefs_loaded(); return g_metalfx_on; }
+void platform_set_metalfx(bool on) {
+  ensure_prefs_loaded();
+  g_metalfx_on = on;
+  [NSUserDefaults.standardUserDefaults setBool:on forKey:@"saifMetalFX"];
+  if (Gfx* g = gfx()) g->set_metalfx(on);
 }
 static NSString* current_input_layout_short() {
   using FnCopyCur = void* (*)();

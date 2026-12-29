@@ -23,6 +23,8 @@ int platform_get_fps_cap();
 void platform_set_fps_cap(int fps);
 int platform_get_obj_shadows();            // 0 = Full (60m), 1 = Short (16m), 2 = Vehicles Only
 void platform_set_obj_shadows(int mode);
+bool platform_get_metalfx();               // MetalFX spatial scaler for Render Scale < 100%
+void platform_set_metalfx(bool on);
 bool samp_enabled();                       // samp.cpp
 bool samp_world_ready();                   // samp.cpp: true once SA-MP reaches game state 9 and connects/shows dialog
 bool samp_can_open_chat();                 // samp.cpp: true in SA-MP gameplay when chat/dialog/scoreboard/menu are closed

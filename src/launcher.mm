@@ -1558,6 +1558,7 @@ static void open_support_folder(NSString* sub) {
 @property(assign) NSMenu* scaleMenu;
 @property(assign) NSMenu* capMenu;
 @property(assign) NSMenu* objShadowMenu;
+@property(assign) NSMenuItem* metalfxItem;
 @property(assign) NSMenuItem* vsyncItem;
 @property(assign) NSMenuItem* hudItem;
 @end
@@ -1577,6 +1578,7 @@ static void open_support_folder(NSString* sub) {
   for (NSMenuItem* it in self.objShadowMenu.itemArray) {
     it.state = (it.tag == osh) ? NSControlStateValueOn : NSControlStateValueOff;
   }
+  self.metalfxItem.state = gta::platform_get_metalfx() ? NSControlStateValueOn : NSControlStateValueOff;
   self.vsyncItem.state = gta::platform_get_vsync() ? NSControlStateValueOn : NSControlStateValueOff;
   self.hudItem.state = gta::platform_get_fps_hud_visible() ? NSControlStateValueOn : NSControlStateValueOff;
 }
@@ -1588,6 +1590,9 @@ static void open_support_folder(NSString* sub) {
 }
 - (void)pickObjShadows:(NSMenuItem*)sender {
   gta::platform_set_obj_shadows(int(sender.tag));
+}
+- (void)toggleMetalFX:(NSMenuItem*)sender {
+  gta::platform_set_metalfx(!gta::platform_get_metalfx());
 }
 - (void)toggleVSync:(NSMenuItem*)sender {
   gta::platform_set_vsync(!gta::platform_get_vsync());
@@ -1676,6 +1681,8 @@ static void install_menu() {
   }
   oshItem.submenu = oshMenu;
   [ig addItem:oshItem];
+  NSMenuItem* mfxItem = [ig addItemWithTitle:@"MetalFX Upscaler" action:@selector(toggleMetalFX:) keyEquivalent:@""];
+  mfxItem.target = g_ingame_menu_target;
   NSMenuItem* vsItem = [ig addItemWithTitle:@"VSync" action:@selector(toggleVSync:) keyEquivalent:@""];
   vsItem.target = g_ingame_menu_target;
   [ig addItem:NSMenuItem.separatorItem];
@@ -1684,6 +1691,7 @@ static void install_menu() {
   g_ingame_menu_target.scaleMenu = scaleMenu;
   g_ingame_menu_target.capMenu = capMenu;
   g_ingame_menu_target.objShadowMenu = oshMenu;
+  g_ingame_menu_target.metalfxItem = mfxItem;
   g_ingame_menu_target.vsyncItem = vsItem;
   g_ingame_menu_target.hudItem = hudItem;
   igItem.submenu = ig;

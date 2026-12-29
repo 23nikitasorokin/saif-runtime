@@ -92,6 +92,7 @@ struct Gfx {
   // Called right before 2D HUD/UI/chat draws begin (allows split 3D render-scale with native-resolution UI).
   virtual void enter_ui_phase() {}
   virtual void set_render_scale(float /*scale*/) {}
+  virtual void set_metalfx(bool /*on*/) {}
   virtual void set_vsync(bool /*on*/) {}
   virtual void set_fps_cap(int /*fps*/) {}
   // Collapse CStencilShadows 2-pass volume draw (CULLFRONT INCR + CULLBACK DECR) into one Metal 2-sided stencil pass.

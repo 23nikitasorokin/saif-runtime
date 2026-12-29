@@ -20,6 +20,8 @@ int platform_get_fps_cap() { return 0; }
 void platform_set_fps_cap(int) {}
 int platform_get_obj_shadows() { return 0; }
 void platform_set_obj_shadows(int) {}
+bool platform_get_metalfx() { return false; }
+void platform_set_metalfx(bool) {}
 void platform_game_clip_cursor(bool) {}
 void platform_game_set_cursor_pos(int, int) {}
 void platform_clipboard_set(const std::string&) {}

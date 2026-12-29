@@ -2,6 +2,7 @@
 // Slice 1: Clear, textures, pre-transformed (XYZRHW / POSITIONT) draws with blend/alpha-test/depth state. T&L and shaders are next.
 #import <objc/runtime.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 extern "C" void* objc_autoreleasePoolPush(void);
@@ -818,6 +819,10 @@ struct MetalGfx : Gfx {
   CAMetalLayer* layer = nil;
   id<MTLTexture> color = nil, depth = nil, white = nil;
   id<MTLTexture> scene_color = nil, scene_depth = nil, ui_color = nil, ui_depth = nil;
+  id<MTLFXSpatialScaler> fx_scaler = nil;
+  std::atomic<int> pending_metalfx{-1};
+  bool cur_metalfx = false;
+  bool enc_dyn_ds = false;
   uint32_t scene_w = 0, scene_h = 0;
   float cur_render_scale = 1.0f;
   std::atomic<float> pending_render_scale{0.0f};
@@ -1170,6 +1175,7 @@ struct MetalGfx : Gfx {
   void set_vsync(bool on) override {
     pending_vsync.store(on ? 1 : 0, std::memory_order_release);
   }
+  void set_metalfx(bool on) override { pending_metalfx.store(on ? 1 : 0, std::memory_order_release); }
   void set_two_sided_shadow(bool on) override { two_sided_shadow = on; }
   void resize(uint32_t W, uint32_t H) override {
     end_pass();
@@ -1194,8 +1200,29 @@ struct MetalGfx : Gfx {
         fprintf(stderr, "[metal] render scale 1.00 (native %ux%u)\n", W, H);
       }
     }
+    MTLTextureUsage sc_usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    MTLTextureUsage ui_usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    fx_scaler = nil;
+    cur_metalfx = platform_get_metalfx();
+    if (cur_metalfx && split_ui_scale && scene_w < W && [MTLFXSpatialScalerDescriptor supportsDevice:dev]) {
+      MTLFXSpatialScalerDescriptor* fd = [MTLFXSpatialScalerDescriptor new];
+      fd.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+      fd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+      fd.inputWidth = scene_w;
+      fd.inputHeight = scene_h;
+      fd.outputWidth = W;
+      fd.outputHeight = H;
+      fd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+      id<MTLFXSpatialScaler> sc = [fd newSpatialScalerWithDevice:dev];
+      if (sc) {
+        fx_scaler = sc;
+        sc_usage |= sc.colorTextureUsage;
+        ui_usage |= sc.outputTextureUsage;
+        fprintf(stderr, "[metal] MetalFX spatial scaler enabled (%ux%u -> %ux%u)\n", scene_w, scene_h, W, H);
+      }
+    }
     MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:scene_w height:scene_h mipmapped:NO];
-    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;
+    d.usage = sc_usage; d.storageMode = MTLStorageModePrivate;
     scene_color = [dev newTextureWithDescriptor:d];
     color = scene_color;
     front = nil; front_valid = false;
@@ -1205,7 +1232,7 @@ struct MetalGfx : Gfx {
     depth = scene_depth;
     if (split_ui_scale) {
       MTLTextureDescriptor* ud = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
-      ud.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; ud.storageMode = MTLStorageModePrivate;
+      ud.usage = ui_usage; ud.storageMode = MTLStorageModePrivate;
       ui_color = [dev newTextureWithDescriptor:ud];
       MTLTextureDescriptor* uz = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:W height:H mipmapped:NO];
       uz.usage = MTLTextureUsageRenderTarget; uz.storageMode = MTLStorageModePrivate;
@@ -1225,21 +1252,29 @@ struct MetalGfx : Gfx {
     uint32_t prev_tgt = cur_tgt;
     if (prev_tgt != 0) set_target(0);
     if (pend_clear_c || pend_clear_z || pend_clear_s) pass();
-    end_pass();
+    end_pass(true);  // scene depth/stencil are cleared next frame, skip DRAM store
     ensure_cb();
-    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = ui_color;
-    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-    static const float full_rect[4] = {0, 0, 1, 1};
-    [e setRenderPipelineState:blit_pso];
-    [e setVertexBytes:full_rect length:sizeof full_rect atIndex:0];
-    [e setVertexBytes:full_rect length:sizeof full_rect atIndex:1];
-    [e setFragmentTexture:scene_color atIndex:0];
-    [e setFragmentSamplerState:blit_smp atIndex:0];
-    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [e endEncoding];
+    if (fx_scaler) {
+      fx_scaler.colorTexture = scene_color;
+      fx_scaler.inputContentWidth = scene_w;
+      fx_scaler.inputContentHeight = scene_h;
+      fx_scaler.outputTexture = ui_color;
+      [fx_scaler encodeToCommandBuffer:cb];
+    } else {
+      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.colorAttachments[0].texture = ui_color;
+      rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+      static const float full_rect[4] = {0, 0, 1, 1};
+      [e setRenderPipelineState:blit_pso];
+      [e setVertexBytes:full_rect length:sizeof full_rect atIndex:0];
+      [e setVertexBytes:full_rect length:sizeof full_rect atIndex:1];
+      [e setFragmentTexture:scene_color atIndex:0];
+      [e setFragmentSamplerState:blit_smp atIndex:0];
+      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [e endEncoding];
+    }
     Tgt& bb = tgts[0];
     bb.color = ui_color; bb.depth = ui_depth;
     bb.w = lw; bb.h = lh; bb.lw = lw; bb.lh = lh;
@@ -1264,7 +1299,17 @@ struct MetalGfx : Gfx {
     in_ui_phase = false;
   }
 
-  void end_pass() { if (enc) { [enc endEncoding]; enc = nil; } }
+  void end_pass(bool discard_ds = false) {
+    if (!enc) return;
+    if (enc_dyn_ds) {
+      MTLStoreAction sa = discard_ds ? MTLStoreActionDontCare : MTLStoreActionStore;
+      [enc setDepthStoreAction:sa];
+      [enc setStencilStoreAction:sa];
+      enc_dyn_ds = false;
+    }
+    [enc endEncoding];
+    enc = nil;
+  }
 
   void ensure_cb() {
     if (cb) return;
@@ -1345,7 +1390,9 @@ struct MetalGfx : Gfx {
     rp.depthAttachment.loadAction = pend_clear_z ? MTLLoadActionClear : MTLLoadActionLoad;
     rp.stencilAttachment.loadAction = pend_clear_s ? MTLLoadActionClear : MTLLoadActionLoad;
     rp.depthAttachment.clearDepth = pend_z; rp.stencilAttachment.clearStencil = pend_stencil;
-    rp.depthAttachment.storeAction = MTLStoreActionStore; rp.stencilAttachment.storeAction = MTLStoreActionStore;
+    enc_dyn_ds = (cur_tgt == 0);
+    rp.depthAttachment.storeAction = enc_dyn_ds ? MTLStoreActionUnknown : MTLStoreActionStore;
+    rp.stencilAttachment.storeAction = enc_dyn_ds ? MTLStoreActionUnknown : MTLStoreActionStore;
     pend_clear_c = pend_clear_z = pend_clear_s = false;
     enc = [cb renderCommandEncoderWithDescriptor:rp];
     ec.valid = false;
@@ -1357,7 +1404,7 @@ struct MetalGfx : Gfx {
 
   void clear(const D3DState& st, uint32_t flags, uint32_t c, float z, uint32_t stencil, uint32_t, const int32_t*) override {
     set_target(st.render_target);
-    if (enc) end_pass();  // restart the pass so the load actions can clear
+    if (enc) end_pass((flags & 6) == 6);  // restart pass; discard depth/stencil if both are about to be cleared
     if (flags & 1) { pend_clear_c = true; pend_color = MTLClearColorMake(((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0, (c >> 24) / 255.0); }
     if (flags & 2) { pend_clear_z = true; pend_z = z; }
     if (flags & 4) { pend_clear_s = true; pend_stencil = stencil; }
@@ -1442,8 +1489,14 @@ struct MetalGfx : Gfx {
     uint32_t au = st.ss[stage][1], av = st.ss[stage][2], mag = st.ss[stage][5], mn = st.ss[stage][6], mp = st.ss[stage][7], an = st.ss[stage][10];
     return au | av << 3 | mag << 6 | mn << 9 | mp << 12 | std::min(an, 16u) << 15;
   }
+  static inline bool effective_blend(const D3DState& st) {
+    if (!st.rs[27]) return false;
+    uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1;
+    // ONE * src + ZERO * dst (ADD) is an exact overwrite; disabling blending enables TBDR Early-Z.
+    return !(sb == 2 && db == 1 && op == 1);
+  }
   static uint64_t psokey(const D3DState& st) {
-    bool blend = st.rs[27]; uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
+    bool blend = effective_blend(st); uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }
     return (blend ? (1 | uint64_t(sb) << 1 | uint64_t(db) << 6 | uint64_t(op) << 11) : 0) | uint64_t(mask) << 20;
   }
@@ -1477,7 +1530,12 @@ struct MetalGfx : Gfx {
   }
 
   static bool uses_fixed_function_alpha_test(const D3DState& st) {
-    return st.rs[15] && st.rs[25] != 0 && st.rs[25] != 8;
+    uint32_t fn = st.rs[25];
+    if (!st.rs[15] || fn == 0 || fn == 8) return false;
+    uint32_t ref = st.rs[24] & 0xffu;
+    if (fn == 7 && ref == 0) return false;    // GREATEREQUAL 0 always passes UNORM
+    if (fn == 3 && ref >= 255) return false;  // LESSEQUAL 255 always passes UNORM
+    return true;
   }
 
   static uint32_t ffs_variant(const D3DState& st, const bool* has_tex) {
@@ -1512,7 +1570,7 @@ struct MetalGfx : Gfx {
   }
 
   id<MTLRenderPipelineState> get_pso(const D3DState& st, const bool* has_tex) {
-    bool blend = st.rs[27]; uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
+    bool blend = effective_blend(st); uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }
     uint32_t v = ffs_variant(st, has_tex);
     uint64_t key = fixed_function_psokey(st, has_tex);
@@ -1560,7 +1618,7 @@ struct MetalGfx : Gfx {
     uint64_t key = psokey(st) | (uint64_t(v) << 59) | (uint64_t(raw_lid) << 44) | (1ull << 62);
     auto it = raw_psos.find(key);
     if (it != raw_psos.end()) return it->second;
-    bool blend = st.rs[27]; uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
+    bool blend = effective_blend(st); uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }
     static NSString* const kVertNames[8] = {
       @"fvs_raw", @"fvs_raw",
@@ -1775,7 +1833,7 @@ struct MetalGfx : Gfx {
   id<MTLRenderPipelineState> get_spso(const D3DState& st, uint64_t key, SProg* vp, SProg* pp, const D3DObj* decl, const uint32_t* strides) {
     auto it = spsos.find(key);
     if (it != spsos.end()) return it->second;
-    bool blend = st.rs[27]; uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
+    bool blend = effective_blend(st); uint32_t sb = st.rs[19], db = st.rs[20], op = st.rs[171] ? st.rs[171] : 1, mask = st.rs[168] & 0xf;
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }
     MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = vp ? vp->fn : [lib newFunctionWithName:@"fvs"];
@@ -2573,7 +2631,7 @@ struct MetalGfx : Gfx {
     @autoreleasepool {
       set_target(d3d_backbuffer_id());
       pass();  // flush any pending clear
-      end_pass();
+      end_pass(true);  // end-of-frame depth/stencil are discarded before next frame
       static const bool skip_present = getenv("GTA_SKIP_PRESENT") != nullptr;   // bench: don't wait for drawables
       if (samp_enabled() && !samp_world_ready() && splash_cover_tex) {
         if (layer && cb && !skip_present) {
@@ -2665,6 +2723,10 @@ struct MetalGfx : Gfx {
       }
       if (float ps = pending_render_scale.exchange(0.0f, std::memory_order_acq_rel); ps > 0.0f && fabsf(ps - cur_render_scale) > 0.001f) {
         cur_render_scale = ps;
+        if (lw && lh) resize(lw, lh);
+      }
+      if (int pm = pending_metalfx.exchange(-1, std::memory_order_acq_rel); pm >= 0 && (pm != 0) != cur_metalfx) {
+        cur_metalfx = (pm != 0);
         if (lw && lh) resize(lw, lh);
       }
       if (!overflow_bufs.empty()) overflow_bufs.clear();

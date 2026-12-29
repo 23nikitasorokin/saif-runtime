@@ -336,6 +336,32 @@ static uint32_t ft_Im3DCopy16(Ctx* c, uint8_t* base) {
   }
   return 0u;
 }
+static uint32_t g_math_ret_va = 0;
+static uint32_t ft_Floor(Ctx* c, uint8_t* base) {
+  double x = 0.0;
+  memcpy(&x, base + c->r[4] + 16, 8);
+  double r = std::floor(x);
+  memcpy(base + g_math_ret_va, &r, 8);
+  return 0u;
+}
+static uint32_t ft_Ceil(Ctx* c, uint8_t* base) {
+  double x = 0.0;
+  memcpy(&x, base + c->r[4] + 16, 8);
+  double r = std::ceil(x);
+  memcpy(base + g_math_ret_va, &r, 8);
+  return 0u;
+}
+static uint32_t ft_Modf(Ctx* c, uint8_t* base) {
+  double x = 0.0;
+  uint32_t iptr = 0;
+  memcpy(&x, base + c->r[4] + 16, 8);
+  memcpy(&iptr, base + c->r[4] + 24, 4);
+  double ip = 0.0;
+  double frac = std::modf(x, &ip);
+  if (iptr >= 0x10000) memcpy(base + iptr, &ip, 8);
+  memcpy(base + g_math_ret_va, &frac, 8);
+  return 0u;
+}
 static uint32_t ft_Control87(Ctx* c, uint8_t* base) {
   uint32_t new_val = ft_arg(c, base, 0);
   uint32_t mask    = ft_arg(c, base, 1);
@@ -1505,41 +1531,55 @@ static void rw_skin_blend_loop(
     uint32_t n, const float* __restrict w, const uint8_t* __restrict idx,
     const uint8_t* __restrict mats, const float* __restrict sp, uint8_t* __restrict dp,
     const float* __restrict sn, uint8_t* __restrict dn, uint32_t stride) {
+  uint32_t prev_idx4 = 0;
+  uint64_t prev_w01 = 0, prev_w23 = 0;
+  bool have_prev = false;
+  float32x4_t c0 = vdupq_n_f32(0), c1 = c0, c2 = c0, c3 = c0;
   for (uint32_t i = 0; i < n; i++, w += 4, idx += 4, sp += 3, dp += stride) {
     __builtin_prefetch(w + 16);
     __builtin_prefetch(sp + 12);
     if constexpr (HasNrm) __builtin_prefetch(sn + 12);
-    float32x4_t c0, c1, c2, c3;
-    float w0 = w[0];
-    const float* m0 = reinterpret_cast<const float*>(mats + (uint32_t(idx[0]) << 6));
-    if (w0 >= 1.0f) {
-      c0 = vld1q_f32(m0 + 0);
-      c1 = vld1q_f32(m0 + 4);
-      c2 = vld1q_f32(m0 + 8);
-      c3 = vld1q_f32(m0 + 12);
-    } else {
-      float w1 = w[1], w2 = w[2], w3 = w[3];
-      const float* m1 = reinterpret_cast<const float*>(mats + (uint32_t(idx[1]) << 6));
-      c0 = vmulq_n_f32(vld1q_f32(m0 + 0), w0);
-      c1 = vmulq_n_f32(vld1q_f32(m0 + 4), w0);
-      c2 = vmulq_n_f32(vld1q_f32(m0 + 8), w0);
-      c3 = vmulq_n_f32(vld1q_f32(m0 + 12), w0);
-      c0 = vfmaq_n_f32(c0, vld1q_f32(m1 + 0), w1);
-      c1 = vfmaq_n_f32(c1, vld1q_f32(m1 + 4), w1);
-      c2 = vfmaq_n_f32(c2, vld1q_f32(m1 + 8), w1);
-      c3 = vfmaq_n_f32(c3, vld1q_f32(m1 + 12), w1);
-      if (w2 > 0.0f) {
-        const float* m2 = reinterpret_cast<const float*>(mats + (uint32_t(idx[2]) << 6));
-        c0 = vfmaq_n_f32(c0, vld1q_f32(m2 + 0), w2);
-        c1 = vfmaq_n_f32(c1, vld1q_f32(m2 + 4), w2);
-        c2 = vfmaq_n_f32(c2, vld1q_f32(m2 + 8), w2);
-        c3 = vfmaq_n_f32(c3, vld1q_f32(m2 + 12), w2);
-        if (w3 > 0.0f) {
-          const float* m3 = reinterpret_cast<const float*>(mats + (uint32_t(idx[3]) << 6));
-          c0 = vfmaq_n_f32(c0, vld1q_f32(m3 + 0), w3);
-          c1 = vfmaq_n_f32(c1, vld1q_f32(m3 + 4), w3);
-          c2 = vfmaq_n_f32(c2, vld1q_f32(m3 + 8), w3);
-          c3 = vfmaq_n_f32(c3, vld1q_f32(m3 + 12), w3);
+    uint32_t idx4;
+    uint64_t w01, w23;
+    memcpy(&idx4, idx, 4);
+    memcpy(&w01, w, 8);
+    memcpy(&w23, w + 2, 8);
+    if (!have_prev || idx4 != prev_idx4 || w01 != prev_w01 || w23 != prev_w23) {
+      have_prev = true;
+      prev_idx4 = idx4; prev_w01 = w01; prev_w23 = w23;
+      float w0 = w[0];
+      const float* m0 = reinterpret_cast<const float*>(mats + (uint32_t(idx[0]) << 6));
+      if (w0 >= 1.0f) {
+        c0 = vld1q_f32(m0 + 0);
+        c1 = vld1q_f32(m0 + 4);
+        c2 = vld1q_f32(m0 + 8);
+        c3 = vld1q_f32(m0 + 12);
+      } else {
+        float w1 = w[1], w2 = w[2], w3 = w[3];
+        c0 = vmulq_n_f32(vld1q_f32(m0 + 0), w0);
+        c1 = vmulq_n_f32(vld1q_f32(m0 + 4), w0);
+        c2 = vmulq_n_f32(vld1q_f32(m0 + 8), w0);
+        c3 = vmulq_n_f32(vld1q_f32(m0 + 12), w0);
+        if (w1 > 0.0f) {
+          const float* m1 = reinterpret_cast<const float*>(mats + (uint32_t(idx[1]) << 6));
+          c0 = vfmaq_n_f32(c0, vld1q_f32(m1 + 0), w1);
+          c1 = vfmaq_n_f32(c1, vld1q_f32(m1 + 4), w1);
+          c2 = vfmaq_n_f32(c2, vld1q_f32(m1 + 8), w1);
+          c3 = vfmaq_n_f32(c3, vld1q_f32(m1 + 12), w1);
+        }
+        if (w2 > 0.0f) {
+          const float* m2 = reinterpret_cast<const float*>(mats + (uint32_t(idx[2]) << 6));
+          c0 = vfmaq_n_f32(c0, vld1q_f32(m2 + 0), w2);
+          c1 = vfmaq_n_f32(c1, vld1q_f32(m2 + 4), w2);
+          c2 = vfmaq_n_f32(c2, vld1q_f32(m2 + 8), w2);
+          c3 = vfmaq_n_f32(c3, vld1q_f32(m2 + 12), w2);
+          if (w3 > 0.0f) {
+            const float* m3 = reinterpret_cast<const float*>(mats + (uint32_t(idx[3]) << 6));
+            c0 = vfmaq_n_f32(c0, vld1q_f32(m3 + 0), w3);
+            c1 = vfmaq_n_f32(c1, vld1q_f32(m3 + 4), w3);
+            c2 = vfmaq_n_f32(c2, vld1q_f32(m3 + 8), w3);
+            c3 = vfmaq_n_f32(c3, vld1q_f32(m3 + 12), w3);
+          }
         }
       }
     }
@@ -1813,6 +1853,9 @@ API("saif", TwoSidedShadowEnd, 0) {
 API("saif", ObjShadowFilter, 0) {
   return apply_obj_shadow_filter(rt.g.ptr(0), rt.cpu().reg(UC_X86_REG_EAX));
 });
+API("saif", Floor, 0) { return 0; });
+API("saif", Ceil, 0) { return 0; });
+API("saif", Modf, 0) { return 0; });
 
 API("saif", ProcessLineTriPrecheck, 0) {
   return 1;
@@ -2214,6 +2257,42 @@ void apply_guest_patches(Runtime& rt) {
       mc[0] = 0xe9; int32_t rj = int32_t(t - (0x82e8a7u + 5)); memcpy(mc + 1, &rj, 4);
     } else {
       fprintf(stderr, "[patch] Control87 intrinsic: bytes differ, not applied\n");
+    }
+    // Native ARM64 floor/ceil/modf bypass CRT _control87 rounding-mode switches (zero mrs/msr fpcr flushes).
+    {
+      uint32_t fva = rt.g.heap_alloc(8);
+      if (fva) {
+        g_math_ret_va = fva;
+        auto hook_dmath = [&](uint32_t va, const char* name, FastThunkFn fn, const uint8_t* pat, size_t len) {
+          uint8_t* m = rt.g.ptr(va);
+          if (memcmp(m, pat, len) != 0) { fprintf(stderr, "[patch] %s: bytes differ, not applied\n", name); return; }
+          uint32_t stub = rt.g.heap_alloc(0x20);
+          if (!stub) return;
+          uint32_t t = rt.make_thunk("saif", name);
+          rt.register_fast_thunk(t, fn, 0);
+          uint8_t* s = rt.g.ptr(stub);
+          size_t k = 0;
+          s[k++] = 0x51;  // push ecx
+          s[k++] = 0x52;  // push edx
+          s[k++] = 0xe8;  // call t
+          int32_t r0 = int32_t(t - (stub + uint32_t(k) + 4));
+          memcpy(s + k, &r0, 4); k += 4;
+          s[k++] = 0x5a;  // pop edx
+          s[k++] = 0x59;  // pop ecx
+          s[k++] = 0xdd; s[k++] = 0x05;  // fld qword ptr [fva]
+          memcpy(s + k, &fva, 4); k += 4;
+          s[k++] = 0xc3;  // ret
+          m[0] = 0xe9;
+          int32_t rj = int32_t(stub - (va + 5));
+          memcpy(m + 1, &rj, 4);
+          fprintf(stderr, "[patch] native %s enabled (0x%x)\n", name, va);
+        };
+        static const uint8_t kFloorCeil[8] = {0x55, 0x8b, 0xec, 0x51, 0x51, 0x53, 0x56, 0xbe};
+        static const uint8_t kModf[8]      = {0x55, 0x8b, 0xec, 0x51, 0x51, 0x53, 0x56, 0x57};
+        hook_dmath(0x828a60, "Floor", ft_Floor, kFloorCeil, sizeof kFloorCeil);
+        hook_dmath(0x82ba31, "Ceil",  ft_Ceil,  kFloorCeil, sizeof kFloorCeil);
+        hook_dmath(0x82b328, "Modf",  ft_Modf,  kModf,      sizeof kModf);
+      }
     }
     struct { uint32_t va; const char* name; FastThunkFn fn; const uint8_t* pat; size_t len; } skin_hooks[] = {
       {0x7caad0u, "RwSkinRigid", ft_RwSkinRigid,

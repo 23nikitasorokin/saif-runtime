@@ -1487,6 +1487,8 @@ struct MetalGfx : Gfx {
 
   static uint32_t samplerkey(const D3DState& st, int stage) {
     uint32_t au = st.ss[stage][1], av = st.ss[stage][2], mag = st.ss[stage][5], mn = st.ss[stage][6], mp = st.ss[stage][7], an = st.ss[stage][10];
+    static const bool af16 = !getenv("GTA_NO_AF16");
+    if (af16 && mp > 1 && mn >= 2 && an < 16) an = 16;
     return au | av << 3 | mag << 6 | mn << 9 | mp << 12 | std::min(an, 16u) << 15;
   }
   static inline bool effective_blend(const D3DState& st) {
@@ -1506,6 +1508,8 @@ struct MetalGfx : Gfx {
   id<MTLSamplerState> get_sampler(const D3DState& st, int stage) {
     auto mode = [](uint32_t a) { return a == 2 ? MTLSamplerAddressModeMirrorRepeat : a == 3 || a == 5 ? MTLSamplerAddressModeClampToEdge : a == 4 ? MTLSamplerAddressModeClampToBorderColor : MTLSamplerAddressModeRepeat; };
     uint32_t au = st.ss[stage][1], av = st.ss[stage][2], bc = st.ss[stage][4], mag = st.ss[stage][5], mn = st.ss[stage][6], mp = st.ss[stage][7], an = st.ss[stage][10];
+    static const bool af16 = !getenv("GTA_NO_AF16");
+    if (af16 && mp > 1 && mn >= 2 && an < 16) an = 16;
     uint32_t bc_mode = 0;   // 0=transparent black, 1=opaque black, 2=opaque white
     if (au == 4 || av == 4) {
       uint32_t a = (bc >> 24) & 0xff, r = (bc >> 16) & 0xff, g = (bc >> 8) & 0xff, b = bc & 0xff;
@@ -1523,7 +1527,7 @@ struct MetalGfx : Gfx {
     d.magFilter = mag == 1 ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
     d.minFilter = mn == 1 ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
     d.mipFilter = mp == 0 || mp == 1 ? MTLSamplerMipFilterNotMipmapped : mp == 2 ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
-    if (mp > 1 && (mag == 3 || mn == 3 || mag == 4 || mn == 4)) d.maxAnisotropy = std::max(1u, std::min(an, 16u));
+    if (mp > 1 && ((af16 && mn >= 2) || mag == 3 || mn == 3 || mag == 4 || mn == 4)) d.maxAnisotropy = std::max(1u, std::min(an, 16u));
     id<MTLSamplerState> s = [dev newSamplerStateWithDescriptor:d];
     samplers[key] = s;
     return s;
@@ -2580,18 +2584,24 @@ struct MetalGfx : Gfx {
       uint32_t sv_w = lw ? lw : w, sv_h = lh ? lh : h;
       if (!C.have_svu || C.svu_gen != st.svu_gen || C.svu_w != sv_w || C.svu_h != sv_h) {
         if (!l.transformed || !C.have_svu || C.svu_w != sv_w || C.svu_h != sv_h) {
-          fill_svu(st, C.svu);
-          C.have_svu = true;
+          decltype(C.svu) svu{}; fill_svu(st, svu);
+          bool changed = !C.have_svu || memcmp(&svu, &C.svu, sizeof svu) != 0;
           C.svu_gen = st.svu_gen; C.svu_w = sv_w; C.svu_h = sv_h;
-          eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.svu, sizeof C.svu, 2);
+          if (changed) {
+            C.svu = svu; C.have_svu = true; C.svu_sent++;
+            eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.svu, sizeof C.svu, 2);
+          } else { C.svu_skip++; }
         }
-      }
+      } else { C.svu_skip++; }
       if (!C.have_vu || C.vu_gen != st.vu_gen || C.vu_xform != l.transformed) {
-        fill_dvu(st, l, C.vu);
-        C.have_vu = true;
+        decltype(C.vu) vu{}; fill_dvu(st, l, vu);
+        bool changed = !C.have_vu || memcmp(&vu, &C.vu, sizeof vu) != 0;
         C.vu_gen = st.vu_gen; C.vu_xform = l.transformed;
-        eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.vu, sizeof C.vu, 1);
-      }
+        if (changed) {
+          C.vu = vu; C.have_vu = true; C.vu_sent++;
+          eimp.setVBytes(e, @selector(setVertexBytes:length:atIndex:), &C.vu, sizeof C.vu, 1);
+        } else { C.vu_skip++; }
+      } else { C.vu_skip++; }
       if (vbuf == C.vbuf) { if (voff != C.voff) { C.voff = voff; eimp.setVBufOff(e, @selector(setVertexBufferOffset:atIndex:), voff, 0); } }
       else { C.vbuf = vbuf; C.voff = voff; eimp.setVBuf(e, @selector(setVertexBuffer:offset:atIndex:), vbuf, voff, 0); }
       if (two_stream) {

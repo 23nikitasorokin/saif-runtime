@@ -142,13 +142,13 @@ void Cpu::set_reg(int r, uint32_t v) {
 
 // ---- helpers called from generated code ---------------------------------------------------------------------
 extern "C" void jit_rep_movs(uint8_t* dst, const uint8_t* src, uint32_t bytes) {
-  if (dst + bytes <= src || src + bytes <= dst || dst < src) { if (dst + bytes <= src || src + bytes <= dst) memcpy(dst, src, bytes); else for (uint32_t i = 0; i < bytes; i++) dst[i] = src[i]; }
+  if (dst <= src || dst >= src + bytes) memmove(dst, src, bytes);
   else for (uint32_t i = 0; i < bytes; i++) dst[i] = src[i];  // dst inside src range: byte-exact forward semantics
 }
 extern "C" void jit_rep_stos(uint8_t* dst, uint32_t value, uint32_t count, uint32_t size) {
   if (size == 1) memset(dst, int(value & 0xff), count);
   else if (size == 2) { uint16_t v = uint16_t(value); for (uint32_t i = 0; i < count; i++) memcpy(dst + 2 * i, &v, 2); }
-  else { for (uint32_t i = 0; i < count; i++) memcpy(dst + 4 * i, &value, 4); }
+  else if (count) memset_pattern4(dst, &value, size_t(count) * 4u);
 }
 
 extern "C" uint32_t jit_pushfd(Ctx* c) { return make_eflags(*c); }

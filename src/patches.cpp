@@ -382,7 +382,17 @@ static uint32_t ft_Control87(Ctx* c, uint8_t* base) {
   }
   return uint32_t(int32_t(int16_t(old_cw)));
 }
-static inline bool sphere_tri_hit_core(float cx, float cy, float cz, float r, const int16_t* verts, const uint16_t* tri, const int16_t* pl) {
+struct SphereAabbI16 {
+  int32_t lo_x, hi_x, lo_y, hi_y, lo_z, hi_z;
+  static inline SphereAabbI16 from(float cx, float cy, float cz, float r) {
+    return {
+      int32_t((cx - r) * 128.0f) - 2, int32_t((cx + r) * 128.0f) + 2,
+      int32_t((cy - r) * 128.0f) - 2, int32_t((cy + r) * 128.0f) + 2,
+      int32_t((cz - r) * 128.0f) - 2, int32_t((cz + r) * 128.0f) + 2,
+    };
+  }
+};
+static inline bool sphere_tri_hit_core_box(float cx, float cy, float cz, float r, const SphereAabbI16& bb, const int16_t* verts, const uint16_t* tri, const int16_t* pl) {
   constexpr float kInv4096 = 1.0f / 4096.0f;
   constexpr float kInv128  = 1.0f / 128.0f;
   float nx = float(pl[0]) * kInv4096, ny = float(pl[1]) * kInv4096, nz = float(pl[2]) * kInv4096;
@@ -394,14 +404,9 @@ static inline bool sphere_tri_hit_core(float cx, float cy, float cz, float r, co
   const int16_t* p1 = verts + uint32_t(tri[1]) * 3;
   const int16_t* p2 = verts + uint32_t(tri[2]) * 3;
   // Conservative integer AABB reject in 1/128-unit space before float conversion / sqrtf.
-  {
-    int32_t lo_x = int32_t((cx - r) * 128.0f) - 2, hi_x = int32_t((cx + r) * 128.0f) + 2;
-    if ((p0[0] < lo_x && p1[0] < lo_x && p2[0] < lo_x) || (p0[0] > hi_x && p1[0] > hi_x && p2[0] > hi_x)) return false;
-    int32_t lo_y = int32_t((cy - r) * 128.0f) - 2, hi_y = int32_t((cy + r) * 128.0f) + 2;
-    if ((p0[1] < lo_y && p1[1] < lo_y && p2[1] < lo_y) || (p0[1] > hi_y && p1[1] > hi_y && p2[1] > hi_y)) return false;
-    int32_t lo_z = int32_t((cz - r) * 128.0f) - 2, hi_z = int32_t((cz + r) * 128.0f) + 2;
-    if ((p0[2] < lo_z && p1[2] < lo_z && p2[2] < lo_z) || (p0[2] > hi_z && p1[2] > hi_z && p2[2] > hi_z)) return false;
-  }
+  if ((p0[0] < bb.lo_x && p1[0] < bb.lo_x && p2[0] < bb.lo_x) || (p0[0] > bb.hi_x && p1[0] > bb.hi_x && p2[0] > bb.hi_x)) return false;
+  if ((p0[1] < bb.lo_y && p1[1] < bb.lo_y && p2[1] < bb.lo_y) || (p0[1] > bb.hi_y && p1[1] > bb.hi_y && p2[1] > bb.hi_y)) return false;
+  if ((p0[2] < bb.lo_z && p1[2] < bb.lo_z && p2[2] < bb.lo_z) || (p0[2] > bb.hi_z && p1[2] > bb.hi_z && p2[2] > bb.hi_z)) return false;
   float v0x = float(p0[0]) * kInv128, v0y = float(p0[1]) * kInv128, v0z = float(p0[2]) * kInv128;
   float v1x = float(p1[0]) * kInv128, v1y = float(p1[1]) * kInv128, v1z = float(p1[2]) * kInv128;
   float v2x = float(p2[0]) * kInv128, v2y = float(p2[1]) * kInv128, v2z = float(p2[2]) * kInv128;
@@ -473,6 +478,9 @@ static inline bool sphere_tri_hit_core(float cx, float cy, float cz, float r, co
       break;
   }
   return dist < r;
+}
+static inline bool sphere_tri_hit_core(float cx, float cy, float cz, float r, const int16_t* verts, const uint16_t* tri, const int16_t* pl) {
+  return sphere_tri_hit_core_box(cx, cy, cz, r, SphereAabbI16::from(cx, cy, cz, r), verts, tri, pl);
 }
 
 static inline bool line_tri_hit_core(float sx, float sy, float sz, float ex, float ey, float ez,
@@ -698,13 +706,14 @@ static uint32_t ft_SphereTriLoopRange(Ctx* c, uint8_t* base) {
   const uint8_t* tris = base + tris_p;
   const uint8_t* planes = base + planes_p;
   int32_t* out_arr = reinterpret_cast<int32_t*>(base + 0x9666e0u);
+  const SphereAabbI16 bb = SphereAabbI16::from(cx, cy, cz, r);
   int32_t i = start_i;
   for (; i + 4 <= end_i + 1; i += 4) {
     uint32_t mask = sphere_plane_mask4(cxs, cys, czs, r, planes + uint32_t(i) * 10);
     while (mask) {
       int k = __builtin_ctz(mask); mask &= mask - 1;
       int32_t idx = i + k;
-      if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10))) {
+      if (sphere_tri_hit_core_box(cx, cy, cz, r, bb, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10))) {
         out_arr[out_cnt++] = idx;
         if (out_cnt >= 0x257) { memcpy(base + orig_esp + 0x44, &out_cnt, 4); return 0u; }
       }
@@ -713,7 +722,7 @@ static uint32_t ft_SphereTriLoopRange(Ctx* c, uint8_t* base) {
   for (; i <= end_i; i++) {
     const uint16_t* tri = reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8);
     const int16_t* pl = reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10);
-    if (sphere_tri_hit_core(cx, cy, cz, r, verts, tri, pl)) {
+    if (sphere_tri_hit_core_box(cx, cy, cz, r, bb, verts, tri, pl)) {
       out_arr[out_cnt++] = i;
       if (out_cnt >= 0x257) break;
     }
@@ -741,13 +750,14 @@ static uint32_t ft_SphereTriLoopAll(Ctx* c, uint8_t* base) {
   const uint8_t* tris = base + tris_p;
   const uint8_t* planes = base + planes_p;
   int32_t* out_arr = reinterpret_cast<int32_t*>(base + 0x9666e0u);
+  const SphereAabbI16 bb = SphereAabbI16::from(cx, cy, cz, r);
   int32_t i = start_i;
   for (; i + 4 <= end_i; i += 4) {
     uint32_t mask = sphere_plane_mask4(cxs, cys, czs, r, planes + uint32_t(i) * 10);
     while (mask) {
       int k = __builtin_ctz(mask); mask &= mask - 1;
       int32_t idx = i + k;
-      if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10))) {
+      if (sphere_tri_hit_core_box(cx, cy, cz, r, bb, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10))) {
         out_arr[out_cnt++] = idx;
         if (out_cnt >= 0x257) { memcpy(base + orig_esp + 0x44, &out_cnt, 4); return uint32_t(out_cnt); }
       }
@@ -756,7 +766,7 @@ static uint32_t ft_SphereTriLoopAll(Ctx* c, uint8_t* base) {
   for (; i < end_i; i++) {
     const uint16_t* tri = reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8);
     const int16_t* pl = reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10);
-    if (sphere_tri_hit_core(cx, cy, cz, r, verts, tri, pl)) {
+    if (sphere_tri_hit_core_box(cx, cy, cz, r, bb, verts, tri, pl)) {
       out_arr[out_cnt++] = i;
       if (out_cnt >= 0x257) break;
     }
@@ -782,18 +792,19 @@ static uint32_t ft_SphereTriLoopBoolRange(Ctx* c, uint8_t* base) {
   const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
   const uint8_t* tris = base + tris_p;
   const uint8_t* planes = base + planes_p;
+  const SphereAabbI16 bb = SphereAabbI16::from(cx, cy, cz, r);
   int32_t i = start_i;
   for (; i + 4 <= end_i + 1; i += 4) {
     uint32_t mask = sphere_plane_mask4(cxs, cys, czs, r, planes + uint32_t(i) * 10);
     while (mask) {
       int k = __builtin_ctz(mask); mask &= mask - 1;
       int32_t idx = i + k;
-      if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10)))
+      if (sphere_tri_hit_core_box(cx, cy, cz, r, bb, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10)))
         return 1u;
     }
   }
   for (; i <= end_i; i++) {
-    if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10)))
+    if (sphere_tri_hit_core_box(cx, cy, cz, r, bb, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10)))
       return 1u;
   }
   return 0u;
@@ -813,18 +824,19 @@ static uint32_t ft_SphereTriLoopBoolAll(Ctx* c, uint8_t* base) {
   const int16_t* verts = reinterpret_cast<const int16_t*>(base + verts_p);
   const uint8_t* tris = base + tris_p;
   const uint8_t* planes = base + planes_p;
+  const SphereAabbI16 bb = SphereAabbI16::from(cx, cy, cz, r);
   int32_t i = 0;
   for (; i + 4 <= cnt; i += 4) {
     uint32_t mask = sphere_plane_mask4(cxs, cys, czs, r, planes + uint32_t(i) * 10);
     while (mask) {
       int k = __builtin_ctz(mask); mask &= mask - 1;
       int32_t idx = i + k;
-      if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10)))
+      if (sphere_tri_hit_core_box(cx, cy, cz, r, bb, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(idx) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(idx) * 10)))
         return 1u;
     }
   }
   for (; i < cnt; i++) {
-    if (sphere_tri_hit_core(cx, cy, cz, r, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10)))
+    if (sphere_tri_hit_core_box(cx, cy, cz, r, bb, verts, reinterpret_cast<const uint16_t*>(tris + uint32_t(i) * 8), reinterpret_cast<const int16_t*>(planes + uint32_t(i) * 10)))
       return 1u;
   }
   return 0u;
@@ -984,23 +996,22 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
   uint32_t* p = reinterpret_cast<uint32_t*>(base + arr_p);
   uint32_t n = *cnt_ptr;
 
-  // O(1) tombstone-free backward-shift hash table + dense L1 edge list (flushed to guest p[] once at exit).
+  // O(1) tombstone-free backward-shift hash table packed into 8-byte slots (1 cache line / 8 probes).
   static constexpr uint32_t kHashSize = 2048;
   static constexpr uint32_t kHashMask = kHashSize - 1;
-  static uint32_t h_key[kHashSize];
-  static uint16_t h_idx[kHashSize];
-  static uint16_t h_gen[kHashSize];
-  static uint32_t l_edge[kHashSize];
-  static uint16_t l_slot[kHashSize];
+  struct EdgeSlot { uint32_t key; uint16_t idx, gen; };
+  struct EdgeItem { uint32_t edge; uint16_t slot, pad; };
+  static EdgeSlot ht[kHashSize];
+  static EdgeItem list[kHashSize];
   static uint16_t cur_gen = 0;
-  if (++cur_gen == 0) { memset(h_gen, 0, sizeof h_gen); cur_gen = 1; }
+  if (++cur_gen == 0) { memset(ht, 0, sizeof ht); cur_gen = 1; }
   uint16_t gen = cur_gen;
   auto h_insert_new = [&](uint32_t ckey, uint32_t orig_edge, uint16_t idx) {
     uint32_t slot = (ckey * 2654435761u) >> 21;
-    while (h_gen[slot & kHashMask] == gen) slot++;
+    while (ht[slot & kHashMask].gen == gen) slot++;
     slot &= kHashMask;
-    h_gen[slot] = gen; h_key[slot] = ckey; h_idx[slot] = idx;
-    l_edge[idx] = orig_edge; l_slot[idx] = uint16_t(slot);
+    ht[slot] = {ckey, idx, gen};
+    list[idx] = {orig_edge, uint16_t(slot), 0};
   };
   bool use_hash = (n < 1024);
   if (use_hash) {
@@ -1011,38 +1022,36 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
       h_insert_new(lo | (hi << 16), e, uint16_t(k));
     }
   }
+  auto flush_list = [&]() {
+    for (uint32_t k = 0; k < n; k++) p[k] = list[k].edge;
+  };
   auto toggle_one = [&](uint16_t a, uint16_t b) {
     uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
     uint32_t ckey = lo | (hi << 16);
     uint32_t slot = ((ckey * 2654435761u) >> 21) & kHashMask;
-    while (h_gen[slot] == gen) {
-      if (h_key[slot] == ckey) {
-        uint32_t idx = h_idx[slot];
+    while (ht[slot].gen == gen) {
+      if (ht[slot].key == ckey) {
+        uint32_t idx = ht[slot].idx;
         // Backward-shift deletion keeps probe chains tombstone-free and O(1).
         uint32_t hole = slot;
         uint32_t cur = (hole + 1) & kHashMask;
-        while (h_gen[cur] == gen) {
-          uint32_t home = ((h_key[cur] * 2654435761u) >> 21) & kHashMask;
-          // Shift cur back to hole if hole lies cyclically in [home, cur).
+        while (ht[cur].gen == gen) {
+          uint32_t home = ((ht[cur].key * 2654435761u) >> 21) & kHashMask;
           if ((cur >= home) ? (hole < home || hole >= cur) : (hole < home && hole >= cur)) {
             cur = (cur + 1) & kHashMask;
             continue;
           }
-          h_key[hole] = h_key[cur];
-          uint16_t cidx = h_idx[cur];
-          h_idx[hole] = cidx;
-          l_slot[cidx] = uint16_t(hole);
+          ht[hole] = ht[cur];
+          list[ht[cur].idx].slot = uint16_t(hole);
           hole = cur;
           cur = (cur + 1) & kHashMask;
         }
-        h_gen[hole] = 0;
+        ht[hole].gen = 0;
         n--;
         if (idx != n) {
-          uint32_t moved = l_edge[n];
-          uint16_t mslot = l_slot[n];
-          l_edge[idx] = moved;
-          l_slot[idx] = mslot;
-          h_idx[mslot] = uint16_t(idx);
+          EdgeItem moved = list[n];
+          list[idx] = moved;
+          ht[moved.slot].idx = uint16_t(idx);
         }
         return;
       }
@@ -1050,11 +1059,11 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
     }
     if (n < 1792) {
       uint32_t orig_edge = uint32_t(a) | (uint32_t(b) << 16);
-      h_gen[slot] = gen; h_key[slot] = ckey; h_idx[slot] = uint16_t(n);
-      l_edge[n] = orig_edge; l_slot[n] = uint16_t(slot);
+      ht[slot] = {ckey, uint16_t(n), gen};
+      list[n] = {orig_edge, uint16_t(slot), 0};
       n++;
     } else if (use_hash) {
-      memcpy(p, l_edge, n * 4u);
+      flush_list();
       use_hash = false;
       p[n++] = uint32_t(a) | (uint32_t(b) << 16);
     }
@@ -1097,7 +1106,7 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
         toggle_one(uint16_t(i2), uint16_t(i0));
       } else {
         if (use_hash) {
-          if (n > 0) memcpy(p, l_edge, n * 4u);
+          flush_list();
           use_hash = false;
         }
         toggle_linear(uint16_t(i0), uint16_t(i1));
@@ -1118,7 +1127,7 @@ static uint32_t ft_ShadowVolumeLoop(Ctx* c, uint8_t* base) {
     }
     tri_idx = i + 1;
   }
-  if (use_hash && n > 0) memcpy(p, l_edge, n * 4u);
+  if (use_hash && n > 0) flush_list();
   *cnt_ptr = uint16_t(n);
   memcpy(base + mesh_p + 0x0c, &num, 4);
   memcpy(base + orig_esp + 0x24, &tri_idx, 4);
@@ -1687,14 +1696,16 @@ static uint32_t ft_ShadowCopyQuads(Ctx* c, uint8_t* base) {
     const uint32_t* src = reinterpret_cast<const uint32_t*>(base + edi_p - 0x18u);
     uint16_t idx = uint16_t(ni);
     for (uint32_t q = 0; q < batch; q++, src += 18, dst_i += 6, dst_v += 6 * 0x24u, idx = uint16_t(idx + 6)) {
-      __builtin_prefetch(src + 36);
-      __builtin_prefetch(dst_v + 432, 1);
-      dst_i[0] = idx;
-      dst_i[1] = uint16_t(idx + 1);
-      dst_i[2] = uint16_t(idx + 2);
-      dst_i[3] = uint16_t(idx + 3);
-      dst_i[4] = uint16_t(idx + 4);
-      dst_i[5] = uint16_t(idx + 5);
+      if (q + 2 < batch) {
+        __builtin_prefetch(src + 36);
+        __builtin_prefetch(dst_v + 432, 1);
+      }
+      uint32_t i01 = uint32_t(idx) | (uint32_t(uint16_t(idx + 1)) << 16);
+      uint32_t i23 = uint32_t(uint16_t(idx + 2)) | (uint32_t(uint16_t(idx + 3)) << 16);
+      uint32_t i45 = uint32_t(uint16_t(idx + 4)) | (uint32_t(uint16_t(idx + 5)) << 16);
+      memcpy(dst_i + 0, &i01, 4);
+      memcpy(dst_i + 2, &i23, 4);
+      memcpy(dst_i + 4, &i45, 4);
       uint32_t* dv = reinterpret_cast<uint32_t*>(dst_v);
       dv[0]  = src[0];  dv[1]  = src[1];  dv[2]  = src[2];  dv[6]  = color;
       dv[9]  = src[3];  dv[10] = src[4];  dv[11] = src[5];  dv[15] = color;

@@ -94,6 +94,8 @@ struct Gfx {
   virtual void set_render_scale(float /*scale*/) {}
   virtual void set_vsync(bool /*on*/) {}
   virtual void set_fps_cap(int /*fps*/) {}
+  // Collapse CStencilShadows 2-pass volume draw (CULLFRONT INCR + CULLBACK DECR) into one Metal 2-sided stencil pass.
+  virtual void set_two_sided_shadow(bool /*on*/) {}
   virtual void clear(const D3DState&, uint32_t flags, uint32_t color, float z, uint32_t stencil, uint32_t count, const int32_t* rects) {}
   virtual void draw(Runtime&, const D3DState&, const DrawCall&) {}
   virtual void present(Runtime&) {}

@@ -1557,6 +1557,7 @@ static void open_support_folder(NSString* sub) {
 @interface SaifInGameMenuTarget : NSObject <NSMenuDelegate>
 @property(assign) NSMenu* scaleMenu;
 @property(assign) NSMenu* capMenu;
+@property(assign) NSMenu* objShadowMenu;
 @property(assign) NSMenuItem* vsyncItem;
 @property(assign) NSMenuItem* hudItem;
 @end
@@ -1572,6 +1573,10 @@ static void open_support_folder(NSString* sub) {
   for (NSMenuItem* it in self.capMenu.itemArray) {
     it.state = (it.tag == cap) ? NSControlStateValueOn : NSControlStateValueOff;
   }
+  int osh = gta::platform_get_obj_shadows();
+  for (NSMenuItem* it in self.objShadowMenu.itemArray) {
+    it.state = (it.tag == osh) ? NSControlStateValueOn : NSControlStateValueOff;
+  }
   self.vsyncItem.state = gta::platform_get_vsync() ? NSControlStateValueOn : NSControlStateValueOff;
   self.hudItem.state = gta::platform_get_fps_hud_visible() ? NSControlStateValueOn : NSControlStateValueOff;
 }
@@ -1580,6 +1585,9 @@ static void open_support_folder(NSString* sub) {
 }
 - (void)pickCap:(NSMenuItem*)sender {
   gta::platform_set_fps_cap(int(sender.tag));
+}
+- (void)pickObjShadows:(NSMenuItem*)sender {
+  gta::platform_set_obj_shadows(int(sender.tag));
 }
 - (void)toggleVSync:(NSMenuItem*)sender {
   gta::platform_set_vsync(!gta::platform_get_vsync());
@@ -1655,6 +1663,19 @@ static void install_menu() {
   }
   capItem.submenu = capMenu;
   [ig addItem:capItem];
+  NSMenuItem* oshItem = [[NSMenuItem alloc] initWithTitle:@"Object Shadows" action:nil keyEquivalent:@""];
+  NSMenu* oshMenu = [[NSMenu alloc] initWithTitle:@"Object Shadows"];
+  oshMenu.delegate = g_ingame_menu_target;
+  const struct { const char* title; int mode; } oshs[] = {
+    {"Full (60m)", 0}, {"Short (16m)", 1}, {"Vehicles Only", 2},
+  };
+  for (auto& o : oshs) {
+    NSMenuItem* oi = [oshMenu addItemWithTitle:@(o.title) action:@selector(pickObjShadows:) keyEquivalent:@""];
+    oi.target = g_ingame_menu_target;
+    oi.tag = o.mode;
+  }
+  oshItem.submenu = oshMenu;
+  [ig addItem:oshItem];
   NSMenuItem* vsItem = [ig addItemWithTitle:@"VSync" action:@selector(toggleVSync:) keyEquivalent:@""];
   vsItem.target = g_ingame_menu_target;
   [ig addItem:NSMenuItem.separatorItem];
@@ -1662,6 +1683,7 @@ static void install_menu() {
   hudItem.target = g_ingame_menu_target;
   g_ingame_menu_target.scaleMenu = scaleMenu;
   g_ingame_menu_target.capMenu = capMenu;
+  g_ingame_menu_target.objShadowMenu = oshMenu;
   g_ingame_menu_target.vsyncItem = vsItem;
   g_ingame_menu_target.hudItem = hudItem;
   igItem.submenu = ig;

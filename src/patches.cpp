@@ -10,6 +10,7 @@
 
 #include "d3d9.h"
 #include "guest.h"
+#include "platform.h"
 #include "win32.h"
 
 namespace gta {
@@ -343,12 +344,16 @@ static uint32_t ft_Control87(Ctx* c, uint8_t* base) {
   c->fcw = new_cw;
   // Sync x87 RC (bits 11:10) -> ARM64 FPCR.RMode (bits 23:22), swapping bit order
   // (x87: 00=RN, 01=RM, 10=RP, 11=RZ; ARM64: 00=RN, 01=RP, 10=RM, 11=RZ).
-  uint32_t rc    = (new_cw >> 10) & 3u;
-  uint32_t rmode = ((rc & 1u) << 1) | (rc >> 1);
-  uint64_t fpcr  = 0;
-  asm volatile("mrs %0, fpcr" : "=r"(fpcr));
-  uint64_t target = (fpcr & ~(3ull << 22)) | (uint64_t(rmode) << 22);
-  if (target != fpcr) asm volatile("msr fpcr, %0" :: "r"(target));
+  // Skip serializing mrs/msr fpcr when rounding mode did not change.
+  uint32_t old_rc = (old_cw >> 10) & 3u;
+  uint32_t rc     = (new_cw >> 10) & 3u;
+  if (rc != old_rc) {
+    uint32_t rmode = ((rc & 1u) << 1) | (rc >> 1);
+    uint64_t fpcr  = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    uint64_t target = (fpcr & ~(3ull << 22)) | (uint64_t(rmode) << 22);
+    if (target != fpcr) asm volatile("msr fpcr, %0" :: "r"(target));
+  }
   return uint32_t(int32_t(int16_t(old_cw)));
 }
 static inline bool sphere_tri_hit_core(float cx, float cy, float cz, float r, const int16_t* verts, const uint16_t* tri, const int16_t* pl) {
@@ -1746,10 +1751,67 @@ static uint32_t ft_EnterUiPhase(Ctx*, uint8_t*) {
   gfx()->enter_ui_phase();
   return 0u;
 }
+static uint32_t ft_TwoSidedShadowBegin(Ctx*, uint8_t*) {
+  gfx()->set_two_sided_shadow(true);
+  return 0u;
+}
+static uint32_t ft_TwoSidedShadowEnd(Ctx*, uint8_t*) {
+  gfx()->set_two_sided_shadow(false);
+  return 0u;
+}
+// Live Object Shadows control (gta_sa.exe CStencilShadows::RenderForObject 0x710310, called only at 0x711e41):
+//   0 = Full (60.0f), 1 = Short (16.0f), 2 = Vehicles Only (clears m_SizeOfShadowFacesData on type-2 objects & skips rebuild).
+// Vehicle/bike shadows go through RenderForVehicle (0x70fae0) and remain untouched in all modes.
+static uint32_t g_obj_shadow_len_va = 0;
+static int g_last_obj_shadow_mode = -1;
+static uint32_t apply_obj_shadow_filter(uint8_t* base, uint32_t obj) {
+  int mode = platform_get_obj_shadows();
+  if (g_obj_shadow_len_va) {
+    float len = (mode == 1) ? 16.0f : 60.0f;
+    memcpy(base + g_obj_shadow_len_va, &len, 4);
+  }
+  if (mode == 2) {
+    if (g_last_obj_shadow_mode != 2) {
+      uint32_t p = 0;
+      memcpy(&p, base + 0x00c6a16c, 4);
+      for (int n = 0; p >= 0x10000 && n < 8192; ++n) {
+        if (base[p + 6] == 2) {
+          uint32_t zero = 0;
+          memcpy(base + p + 0x0c, &zero, 4);
+        }
+        uint32_t next = 0;
+        memcpy(&next, base + p + 0x14, 4);
+        p = next;
+      }
+      g_last_obj_shadow_mode = 2;
+    }
+    if (obj >= 0x10000 && base[obj + 6] == 2) {
+      uint32_t zero = 0;
+      memcpy(base + obj + 0x0c, &zero, 4);
+    }
+    return 1u;
+  }
+  g_last_obj_shadow_mode = mode;
+  return 0u;
+}
+static uint32_t ft_ObjShadowFilter(Ctx* c, uint8_t* base) {
+  return apply_obj_shadow_filter(base, c->r[0]);
+}
 
 API("saif", EnterUiPhase, 0) {
   gfx()->enter_ui_phase();
   return 0;
+});
+API("saif", TwoSidedShadowBegin, 0) {
+  gfx()->set_two_sided_shadow(true);
+  return 0;
+});
+API("saif", TwoSidedShadowEnd, 0) {
+  gfx()->set_two_sided_shadow(false);
+  return 0;
+});
+API("saif", ObjShadowFilter, 0) {
+  return apply_obj_shadow_filter(rt.g.ptr(0), rt.cpu().reg(UC_X86_REG_EAX));
 });
 
 API("saif", ProcessLineTriPrecheck, 0) {
@@ -1800,6 +1862,120 @@ void apply_guest_patches(Runtime& rt) {
     static const uint8_t dfe_orig[6] = {0x56, 0x8b, 0xf1, 0x8a, 0x46, 0x32};  // DrawFrontEnd (0x57c290)
     patch_ui_entry(0x53e230, r2d_orig, sizeof r2d_orig, "Render2dStuff");
     patch_ui_entry(0x57c290, dfe_orig, sizeof dfe_orig, "DrawFrontEnd");
+  }
+  // Two-sided hardware stencil shadows (gta_sa.exe 0x7114d8..0x711513):
+  // Collapse CStencilShadows::RenderStencilShadows()'s identical Pass 1 (CULLFRONT/INCR) and
+  // Pass 2 (CULLBACK/DECR) into a single Metal cull-none two-sided stencil draw (cuts ShadowCopyQuads +
+  // Pass 2 CPU/GPU vertex work in half, pixel-identical).
+  if (!getenv("GTA_NO_2SIDED_SHADOWS")) {
+    static const uint8_t sh_call1[5] = {0xe8, 0x73, 0xf8, 0xff, 0xff};  // 0x7114d8: call 0x710d50
+    static const uint8_t sh_after[6] = {0x8b, 0x0d, 0x24, 0x7b, 0xc9, 0x00};  // 0x711513: mov ecx, [0xc97b24]
+    uint8_t* m1 = rt.g.ptr(0x7114d8);
+    uint8_t* m2 = rt.g.ptr(0x711513);
+    if (!memcmp(m1, sh_call1, 5) && !memcmp(m2, sh_after, 6)) {
+      uint32_t cur = rt.g.heap_alloc(0x40);
+      if (cur) {
+        uint32_t tb = rt.make_thunk("saif", "TwoSidedShadowBegin");
+        uint32_t te = rt.make_thunk("saif", "TwoSidedShadowEnd");
+        rt.register_fast_thunk(tb, ft_TwoSidedShadowBegin, 0);
+        rt.register_fast_thunk(te, ft_TwoSidedShadowEnd, 0);
+        uint8_t* s = rt.g.ptr(cur);
+        size_t k = 0;
+        auto emit_call = [&](uint32_t target) {
+          s[k++] = 0xe8;
+          int32_t r = int32_t(target - (cur + uint32_t(k) + 4));
+          memcpy(s + k, &r, 4); k += 4;
+        };
+        // Wait: 0x710d50 is cdecl and reads [esp+4] (CRGBA* passed right before 0x7114d8).
+        // Preserve eax/ecx/edx/flags around our begin/end thunks so [esp+4] stays untouched for 0x710d50!
+        s[k++] = 0x60; s[k++] = 0x9c;
+        emit_call(tb);
+        s[k++] = 0x9d; s[k++] = 0x61;
+        emit_call(0x710d50u);
+        s[k++] = 0x60; s[k++] = 0x9c;
+        emit_call(te);
+        s[k++] = 0x9d; s[k++] = 0x61;
+        s[k++] = 0xe9;
+        int32_t rj_end = int32_t(0x711513u - (cur + uint32_t(k) + 4));
+        memcpy(s + k, &rj_end, 4); k += 4;
+        m1[0] = 0xe9;
+        int32_t rj = int32_t(cur - (0x7114d8u + 5));
+        memcpy(m1 + 1, &rj, 4);
+        fprintf(stderr, "[patch] two-sided hardware stencil shadows enabled (0x7114d8 -> 0x711513)\n");
+      }
+    } else fprintf(stderr, "[patch] two-sided stencil shadows: bytes differ, not applied\n");
+  }
+  // Object Shadows live control (Full 60m / Short 16m / Vehicles Only):
+  // Repoint ONLY the 6 fmul [0x858b34] instructions inside CStencilShadows::RenderForObject (0x710310)
+  // to a dedicated guest float so the shared 60.0f constant pool entry (373 refs) is never mutated.
+  {
+    static const uint32_t kLenSites[6] = {0x710785, 0x71079a, 0x7107a8, 0x7108f6, 0x710908, 0x71091e};
+    static const uint8_t kFmul60[6] = {0xd8, 0x0d, 0x34, 0x8b, 0x85, 0x00};
+    static const uint8_t kCallObj[5] = {0xe8, 0xca, 0xe4, 0xff, 0xff};  // 0x711e41: call 0x710310
+    bool ok = memcmp(rt.g.ptr(0x711e41), kCallObj, 5) == 0;
+    for (uint32_t va : kLenSites) {
+      if (memcmp(rt.g.ptr(va), kFmul60, 6) != 0) ok = false;
+    }
+    if (ok) {
+      uint32_t fva = rt.g.heap_alloc(4);
+      uint32_t stub = rt.g.heap_alloc(0x40);
+      if (fva && stub) {
+        g_obj_shadow_len_va = fva;
+        int mode = platform_get_obj_shadows();
+        float init_len = (mode == 1) ? 16.0f : 60.0f;
+        memcpy(rt.g.ptr(fva), &init_len, 4);
+        for (uint32_t va : kLenSites) memcpy(rt.g.ptr(va + 2), &fva, 4);
+        uint32_t tf = rt.make_thunk("saif", "ObjShadowFilter");
+        rt.register_fast_thunk(tf, ft_ObjShadowFilter, 0);
+        uint8_t* s = rt.g.ptr(stub);
+        size_t k = 0;
+        s[k++] = 0x51;  // push ecx
+        s[k++] = 0x52;  // push edx
+        s[k++] = 0x9c;  // pushfd
+        s[k++] = 0xe8;  // call tf (eax = obj)
+        int32_t r0 = int32_t(tf - (stub + uint32_t(k) + 4));
+        memcpy(s + k, &r0, 4); k += 4;
+        s[k++] = 0x9d;  // popfd
+        s[k++] = 0x5a;  // pop edx
+        s[k++] = 0x59;  // pop ecx
+        s[k++] = 0x85; s[k++] = 0xc0;  // test eax, eax
+        s[k++] = 0x75; s[k++] = 0x05;  // jnz +5 (skip call 0x710310)
+        s[k++] = 0xe8;  // call 0x710310
+        int32_t rc = int32_t(0x710310u - (stub + uint32_t(k) + 4));
+        memcpy(s + k, &rc, 4); k += 4;
+        s[k++] = 0xe9;  // jmp 0x711e46
+        int32_t rj_end = int32_t(0x711e46u - (stub + uint32_t(k) + 4));
+        memcpy(s + k, &rj_end, 4); k += 4;
+        uint8_t* m = rt.g.ptr(0x711e41);
+        m[0] = 0xe9;
+        int32_t rj = int32_t(stub - (0x711e41u + 5));
+        memcpy(m + 1, &rj, 4);
+        fprintf(stderr, "[patch] object shadows live control enabled (mode=%d, len_va=0x%x)\n", mode, fva);
+      }
+    } else fprintf(stderr, "[patch] object shadows control: bytes differ, not applied\n");
+  }
+  // High-FPS aiming walk/strafe fix (gta_sa.exe 0x61e0c0):
+  // Vanilla computes step = CTimer::ms_fTimeStep * 0.07f, which shrinks below the aiming-walk
+  // movement threshold above ~73 FPS and freezes strafing while aiming Deagle/rifles (even at Hitman skill).
+  // Normalize to the vanilla 30 FPS step (0.07f * 50/30) so aiming walk works at any FPS (matches FramerateVigilante).
+  if (!getenv("GTA_NO_FPS_FIXES")) {
+    static const uint8_t aim_orig[16] = {
+      0xd9, 0x05, 0x5c, 0xcb, 0xb7, 0x00,  // fld dword ptr [CTimer::ms_fTimeStep]
+      0x8b, 0x54, 0x24, 0x04,              // mov edx, [esp+4]
+      0xd8, 0x0d, 0xa8, 0x8c, 0x85, 0x00   // fmul dword ptr [0x858ca8] (0.07f)
+    };
+    uint8_t* m = rt.g.ptr(0x61e0c0);
+    if (!memcmp(m, aim_orig, sizeof aim_orig)) {
+      uint32_t caddr = rt.g.heap_alloc(16);
+      if (caddr) {
+        float step30 = 0.07f * (50.0f / 30.0f);
+        memcpy(rt.g.ptr(caddr), &step30, 4);
+        m[0] = 0xd9; m[1] = 0x05;
+        memcpy(m + 2, &caddr, 4);
+        memset(m + 10, 0x90, 6);
+        fprintf(stderr, "[patch] high-FPS aiming walk fix applied (0x61e0c0 -> %.6f)\n", step30);
+      }
+    } else fprintf(stderr, "[patch] high-FPS aiming walk fix: bytes differ, not applied\n");
   }
   if (getenv("GTA_UNCAP")) {   // benchmarking: drop the game's 14 ms minimum frame time (the spin in 0x53e920) to expose real capacity
     uint8_t* m = rt.g.ptr(0x53e94a);

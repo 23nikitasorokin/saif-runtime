@@ -826,6 +826,7 @@ struct MetalGfx : Gfx {
   bool vsync_active = false;
   uint64_t pace_next_ns = 0;
   bool split_ui_scale = false, in_ui_phase = false;
+  bool two_sided_shadow = false;
   id<MTLTexture> front = nil; bool front_valid = false;   // copy of the last presented frame (SA-MP only)
   id<MTLCommandBuffer> cb = nil;
   id<MTLRenderCommandEncoder> enc = nil;
@@ -844,7 +845,7 @@ struct MetalGfx : Gfx {
 
   // Last state issued on the current encoder (reset whenever a new encoder is started in pass()).
   struct EncCache {
-    bool valid = false, have_misc = false, have_vu = false, have_svu = false, have_fu = false, raw_const_bound = false;
+    bool valid = false, have_misc = false, have_vu = false, have_svu = false, have_fu = false, raw_const_bound = false, rs_two_sided = false;
     id<MTLRenderPipelineState> pso = nil; uint64_t pso_key = 0; uint16_t pso_raw_lid = 0;
     id<MTLDepthStencilState> dss = nil; std::array<uint32_t, 16> dss_key{};
     uint32_t stencil_ref = 0, cull = 0, fill = 0, bias[2] = {};
@@ -1169,10 +1170,7 @@ struct MetalGfx : Gfx {
   void set_vsync(bool on) override {
     pending_vsync.store(on ? 1 : 0, std::memory_order_release);
   }
-  void set_fps_cap(int fps) override {
-    if (fps != 0 && (fps < 30 || fps > 300)) fps = 0;
-    fps_cap.store(fps, std::memory_order_release);
-  }
+  void set_two_sided_shadow(bool on) override { two_sided_shadow = on; }
   void resize(uint32_t W, uint32_t H) override {
     end_pass();
     float scale = cur_render_scale;
@@ -1449,8 +1447,8 @@ struct MetalGfx : Gfx {
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }
     return (blend ? (1 | uint64_t(sb) << 1 | uint64_t(db) << 6 | uint64_t(op) << 11) : 0) | uint64_t(mask) << 20;
   }
-  static std::array<uint32_t, 16> dsskey(const D3DState& st) {
-    return {st.rs[7] != 0u, st.rs[14] != 0u, st.rs[23], st.rs[52] != 0u, st.rs[53], st.rs[54], st.rs[55], st.rs[56], st.rs[58], st.rs[59]};
+  std::array<uint32_t, 16> dsskey(const D3DState& st) {
+    return {st.rs[7] != 0u, st.rs[14] != 0u, st.rs[23], st.rs[52] != 0u, st.rs[53], st.rs[54], st.rs[55], st.rs[56], st.rs[58], st.rs[59], two_sided_shadow ? 1u : 0u};
   }
   id<MTLSamplerState> get_sampler(const D3DState& st, int stage) {
     auto mode = [](uint32_t a) { return a == 2 ? MTLSamplerAddressModeMirrorRepeat : a == 3 || a == 5 ? MTLSamplerAddressModeClampToEdge : a == 4 ? MTLSamplerAddressModeClampToBorderColor : MTLSamplerAddressModeRepeat; };
@@ -1626,7 +1624,7 @@ struct MetalGfx : Gfx {
 
   id<MTLDepthStencilState> get_dss(const D3DState& st) {
     bool ztest = st.rs[7] != 0, zw = st.rs[14] != 0, sten = st.rs[52] != 0;
-    std::array<uint32_t, 16> key = {ztest, zw, st.rs[23], sten, st.rs[53], st.rs[54], st.rs[55], st.rs[56], st.rs[58], st.rs[59]};
+    std::array<uint32_t, 16> key = {ztest, zw, st.rs[23], sten, st.rs[53], st.rs[54], st.rs[55], st.rs[56], st.rs[58], st.rs[59], two_sided_shadow ? 1u : 0u};
     auto it = dsss.find(key);
     if (it != dsss.end()) return it->second;
     MTLDepthStencilDescriptor* d = [MTLDepthStencilDescriptor new];
@@ -1639,7 +1637,17 @@ struct MetalGfx : Gfx {
       sd.depthStencilPassOperation = stencil_op(st.rs[55]);
       sd.stencilCompareFunction = (MTLCompareFunction)cmp_func(st.rs[56]);
       sd.readMask = st.rs[58]; sd.writeMask = st.rs[59];
-      d.frontFaceStencil = d.backFaceStencil = sd;
+      if (two_sided_shadow) {
+        // CStencilShadows::RenderStencilShadows: Pass 1 keeps back faces (CULLFRONT) with INCR;
+        // Pass 2 keeps front faces (CULLBACK) with DECR. Both execute in one cull-none pass.
+        MTLStencilDescriptor* back = [sd copy];
+        sd.depthFailureOperation = MTLStencilOperationDecrementWrap;
+        back.depthFailureOperation = MTLStencilOperationIncrementWrap;
+        d.frontFaceStencil = sd;
+        d.backFaceStencil = back;
+      } else {
+        d.frontFaceStencil = d.backFaceStencil = sd;
+      }
     }
     id<MTLDepthStencilState> s = [dev newDepthStencilStateWithDescriptor:d];
     dsss[key] = s;
@@ -2062,7 +2070,7 @@ struct MetalGfx : Gfx {
     EncCache& C = ec;
     eimp.ensure(e);
     if (!C.valid) { C = EncCache(); C.valid = true; eimp.setWinding(e, @selector(setFrontFacingWinding:), MTLWindingClockwise); }
-    else if (C.have_misc && C.rs_gen == st.rs_gen && C.rs_xform == transformed) return;
+    else if (C.have_misc && C.rs_gen == st.rs_gen && C.rs_xform == transformed && C.rs_two_sided == two_sided_shadow) return;
     std::array<uint32_t, 16> dkey = dsskey(st);
     if (dkey != C.dss_key || !C.dss) { C.dss = get_dss(st); C.dss_key = dkey; eimp.setDSS(e, @selector(setDepthStencilState:), C.dss); }
     if (st.rs[57] != C.stencil_ref || !C.have_misc) { C.stencil_ref = st.rs[57]; eimp.setStencil(e, @selector(setStencilReferenceValue:), C.stencil_ref); }
@@ -2087,7 +2095,7 @@ struct MetalGfx : Gfx {
     }
     MTLScissorRect sc{NSUInteger(sx), NSUInteger(sy), NSUInteger(sw), NSUInteger(sh)};
     if (!C.have_misc || memcmp(&sc, &C.sc, sizeof sc)) { C.sc = sc; eimp.setScissor(e, @selector(setScissorRect:), sc); }
-    uint32_t cull = st.rs[22] == 2 ? 1 : st.rs[22] == 3 ? 2 : 0;
+    uint32_t cull = two_sided_shadow ? 0u : (st.rs[22] == 2 ? 1u : st.rs[22] == 3 ? 2u : 0u);
     if (!C.have_misc || cull != C.cull) { C.cull = cull; eimp.setCull(e, @selector(setCullMode:), cull == 1 ? MTLCullModeFront : cull == 2 ? MTLCullModeBack : MTLCullModeNone); }
     uint32_t fill = st.rs[8] == 2;
     if (!C.have_misc || fill != C.fill) { C.fill = fill; eimp.setFill(e, @selector(setTriangleFillMode:), fill ? MTLTriangleFillModeLines : MTLTriangleFillModeFill); }
@@ -2096,6 +2104,7 @@ struct MetalGfx : Gfx {
     C.have_misc = true;
     C.rs_gen = st.rs_gen;
     C.rs_xform = transformed;
+    C.rs_two_sided = two_sided_shadow;
   }
 
   bool dbg_draws = getenv("GTA_DRAW_SUMMARY") != nullptr; std::map<uint32_t, uint64_t> dbg_cnt;   // debug

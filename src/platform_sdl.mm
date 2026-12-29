@@ -139,6 +139,7 @@ static bool g_fps_visible = true;
 static float g_render_scale = 1.0f;
 static bool g_vsync_on = false;
 static int g_fps_cap = 0;
+static int g_obj_shadows = 0;  // 0 = Full (60m), 1 = Short (16m), 2 = Vehicles Only
 static bool g_prefs_loaded = false;
 
 static void ensure_prefs_loaded() {
@@ -166,6 +167,14 @@ static void ensure_prefs_loaded() {
   if (const char* env = getenv("GTA_FPS_CAP"); env && *env) {
     int c = atoi(env);
     if (c == 0 || (c >= 30 && c <= 300)) g_fps_cap = c;
+  }
+  if (id v = [ud objectForKey:@"saifObjShadows"]) {
+    int m = [v intValue];
+    if (m >= 0 && m <= 2) g_obj_shadows = m;
+  }
+  if (const char* env = getenv("GTA_OBJ_SHADOWS"); env && *env) {
+    int m = atoi(env);
+    if (m >= 0 && m <= 2) g_obj_shadows = m;
   }
 }
 
@@ -198,6 +207,13 @@ void platform_set_fps_cap(int fps) {
   g_fps_cap = fps;
   [NSUserDefaults.standardUserDefaults setInteger:fps forKey:@"saifFpsCap"];
   if (Gfx* g = gfx()) g->set_fps_cap(fps);
+}
+int platform_get_obj_shadows() { ensure_prefs_loaded(); return g_obj_shadows; }
+void platform_set_obj_shadows(int mode) {
+  ensure_prefs_loaded();
+  if (mode < 0 || mode > 2) mode = 0;
+  g_obj_shadows = mode;
+  [NSUserDefaults.standardUserDefaults setInteger:mode forKey:@"saifObjShadows"];
 }
 static NSString* current_input_layout_short() {
   using FnCopyCur = void* (*)();
